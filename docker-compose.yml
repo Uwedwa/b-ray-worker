@@ -1,0 +1,13 @@
+services:
+  xray-worker:
+    build: .
+    container_name: xray-worker
+    restart: unless-stopped
+    ports:
+      - "8790:8765"
+    volumes:
+      - ./cache:/app/cache
+    environment:
+      - XRAY_WORKER_TOKEN=${XRAY_WORKER_TOKEN:-changeme-xray-token}
+      - INSIGHTFACE_MODEL=buffalo_l
+      - FACE_THRESHOLD=0.32
