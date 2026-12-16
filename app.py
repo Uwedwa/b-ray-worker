@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 import httpx
 import numpy as np
+import onnxruntime as ort
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from insightface.app import FaceAnalysis
 from shazamio import Shazam
@@ -25,8 +26,9 @@ MAX_REFS = int(os.getenv("MAX_FACE_REFS", "5"))
 SELF_LEARN_MIN = float(os.getenv("SELF_LEARN_MIN", "0.58"))
 NO_FACE_TTL_SECONDS = 3600
 
-app = FastAPI(title="Jellyfin X-Ray Worker", version="0.2.1")
+app = FastAPI(title="Jellyfin X-Ray Worker", version="0.3.0")
 face_app: Optional[FaceAnalysis] = None
+active_providers: List[str] = ["CPUExecutionProvider"]
 shazam = Shazam()
 _face_lock = threading.Lock()
 _no_face_cache: Dict[str, float] = {}
@@ -34,9 +36,28 @@ _no_face_cache: Dict[str, float] = {}
 
 @app.on_event("startup")
 def load_models() -> None:
-    global face_app
-    face_app = FaceAnalysis(name=MODEL_NAME, providers=["CPUExecutionProvider"])
-    face_app.prepare(ctx_id=0, det_size=(640, 640))
+    global face_app, active_providers
+    avail = ort.get_available_providers()
+    use_gpu = os.getenv("XRAY_USE_GPU", "1").strip().lower() not in ("0", "false", "no")
+    if use_gpu and "CUDAExecutionProvider" in avail:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        ctx_id = 0
+    else:
+        providers = ["CPUExecutionProvider"]
+        ctx_id = -1
+
+    try:
+        fa = FaceAnalysis(name=MODEL_NAME, providers=providers)
+        fa.prepare(ctx_id=ctx_id, det_size=(640, 640))
+        face_app = fa
+        active_providers = providers
+    except Exception as ex:
+        print(f"[xray] GPU init failed ({ex}), falling back to CPUExecutionProvider", flush=True)
+        fa = FaceAnalysis(name=MODEL_NAME, providers=["CPUExecutionProvider"])
+        fa.prepare(ctx_id=-1, det_size=(640, 640))
+        face_app = fa
+        active_providers = ["CPUExecutionProvider"]
+    print(f"[xray] Loaded model={MODEL_NAME} providers={active_providers}", flush=True)
 
 
 def verify_token(authorization: Optional[str]) -> None:
@@ -292,6 +313,7 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "model": MODEL_NAME,
+        "providers": active_providers,
         "ready": face_app is not None,
     }
 
