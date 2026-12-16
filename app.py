@@ -1,7 +1,10 @@
 import asyncio
 import json
 import os
+import re
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -20,10 +23,13 @@ MODEL_NAME = os.getenv("INSIGHTFACE_MODEL", "buffalo_l")
 FACE_THRESHOLD = float(os.getenv("FACE_THRESHOLD", "0.32"))
 MAX_REFS = int(os.getenv("MAX_FACE_REFS", "5"))
 SELF_LEARN_MIN = float(os.getenv("SELF_LEARN_MIN", "0.58"))
+NO_FACE_TTL_SECONDS = 3600
 
-app = FastAPI(title="Jellyfin X-Ray Worker", version="0.2.0")
+app = FastAPI(title="Jellyfin X-Ray Worker", version="0.2.1")
 face_app: Optional[FaceAnalysis] = None
 shazam = Shazam()
+_face_lock = threading.Lock()
+_no_face_cache: Dict[str, float] = {}
 
 
 @app.on_event("startup")
@@ -40,19 +46,29 @@ def verify_token(authorization: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid worker token")
 
 
+def safe_pid(pid: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", pid.strip())
+    return cleaned or "unknown"
+
+
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     denom = float(np.linalg.norm(a) * np.linalg.norm(b))
     return float(np.dot(a, b) / denom) if denom > 0 else 0.0
 
 
-def extract_single_embedding(img_bytes: bytes) -> Optional[np.ndarray]:
+def _detect_faces_sync(img_bytes: bytes) -> List[Any]:
     if face_app is None or not img_bytes:
-        return None
+        return []
     arr = np.frombuffer(img_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
-        return None
-    faces = face_app.get(img)
+        return []
+    with _face_lock:
+        return face_app.get(img)
+
+
+def _extract_single_embedding_sync(img_bytes: bytes) -> Optional[np.ndarray]:
+    faces = _detect_faces_sync(img_bytes)
     if not faces:
         return None
     best = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
@@ -60,7 +76,7 @@ def extract_single_embedding(img_bytes: bytes) -> Optional[np.ndarray]:
 
 
 def load_cached_refs(pid: str) -> Optional[np.ndarray]:
-    cache_file = CACHE_DIR / f"{pid}.npy"
+    cache_file = CACHE_DIR / f"{safe_pid(pid)}.npy"
     if not cache_file.exists():
         return None
     try:
@@ -73,9 +89,35 @@ def load_cached_refs(pid: str) -> Optional[np.ndarray]:
 
 def save_cached_refs(pid: str, refs: np.ndarray) -> None:
     try:
-        np.save(CACHE_DIR / f"{pid}.npy", np.atleast_2d(refs.astype(np.float32)))
+        spid = safe_pid(pid)
+        target = CACHE_DIR / f"{spid}.npy"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{spid}_", suffix=".npy", dir=str(CACHE_DIR))
+        os.close(fd)
+        try:
+            with open(tmp_name, "wb") as f:
+                np.save(f, np.atleast_2d(refs.astype(np.float32)))
+            os.replace(tmp_name, target)
+        finally:
+            if os.path.exists(tmp_name):
+                os.remove(tmp_name)
     except Exception:
         pass
+
+
+def _is_no_face_cached(pid: str) -> bool:
+    exp = _no_face_cache.get(pid)
+    if exp is None:
+        return False
+    if time.monotonic() > exp:
+        _no_face_cache.pop(pid, None)
+        return False
+    return True
+
+
+def _mark_no_face(pid: str) -> None:
+    if len(_no_face_cache) > 5000:
+        _no_face_cache.clear()
+    _no_face_cache[pid] = time.monotonic() + NO_FACE_TTL_SECONDS
 
 
 async def fetch_tmdb_refs(
@@ -103,7 +145,7 @@ async def fetch_tmdb_refs(
             ir = await client.get(f"https://image.tmdb.org/t/p/w342{fp}", timeout=6.0)
             if ir.status_code != 200:
                 continue
-            emb = extract_single_embedding(ir.content)
+            emb = await asyncio.to_thread(_extract_single_embedding_sync, ir.content)
             if emb is None:
                 continue
             sim = cosine_sim(base_emb, emb)
@@ -116,6 +158,7 @@ async def fetch_tmdb_refs(
 
 async def get_cast_embeddings(
     client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
     person: Dict[str, Any],
     tmdb_api_key: Optional[str],
 ) -> Optional[np.ndarray]:
@@ -128,23 +171,29 @@ async def get_cast_embeddings(
     cached = load_cached_refs(pid)
     if cached is not None:
         if tmdb_api_key and tmdb_id and cached.shape[0] == 1:
-            extra = await fetch_tmdb_refs(client, tmdb_id, tmdb_api_key, cached[0])
+            async with sem:
+                extra = await fetch_tmdb_refs(client, tmdb_id, tmdb_api_key, cached[0])
             if extra:
                 merged = np.vstack([cached, *extra])[:MAX_REFS]
                 save_cached_refs(pid, merged)
                 return merged
         return cached
 
+    if _is_no_face_cached(pid):
+        return None
+
     try:
-        resp = await client.get(img_url, timeout=8.0)
-        if resp.status_code != 200:
-            return None
-        base_emb = extract_single_embedding(resp.content)
-        if base_emb is None:
-            return None
-        refs = [base_emb]
-        if tmdb_api_key and tmdb_id:
-            refs.extend(await fetch_tmdb_refs(client, tmdb_id, tmdb_api_key, base_emb))
+        async with sem:
+            resp = await client.get(img_url, timeout=8.0)
+            if resp.status_code != 200:
+                return None
+            base_emb = await asyncio.to_thread(_extract_single_embedding_sync, resp.content)
+            if base_emb is None:
+                _mark_no_face(pid)
+                return None
+            refs = [base_emb]
+            if tmdb_api_key and tmdb_id:
+                refs.extend(await fetch_tmdb_refs(client, tmdb_id, tmdb_api_key, base_emb))
         merged = np.vstack(refs[:MAX_REFS])
         save_cached_refs(pid, merged)
         return merged
@@ -160,17 +209,13 @@ async def recognize_faces(
     if face_app is None or not frame_bytes or not cast:
         return []
 
-    arr = np.frombuffer(frame_bytes, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        return []
-
-    detected = face_app.get(img)
+    detected = await asyncio.to_thread(_detect_faces_sync, frame_bytes)
     if not detected:
         return []
 
+    sem = asyncio.Semaphore(6)
     async with httpx.AsyncClient() as client:
-        embs = await asyncio.gather(*(get_cast_embeddings(client, p, tmdb_api_key) for p in cast))
+        embs = await asyncio.gather(*(get_cast_embeddings(client, sem, p, tmdb_api_key) for p in cast))
 
     cast_embs = [(p, e) for p, e in zip(cast, embs) if e is not None]
     if not cast_embs:
