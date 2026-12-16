@@ -9,7 +9,7 @@ Dockerized Python worker service providing **face recognition** (InsightFace `bu
 ```bash
 cp .env.example .env
 # Edit .env and set a strong XRAY_WORKER_TOKEN
-docker compose up -d --build
+docker compose up -d
 ```
 
 The worker listens on port `8790` (mapped to container port `8765`) by default.

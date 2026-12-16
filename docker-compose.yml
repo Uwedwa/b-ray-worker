@@ -1,6 +1,6 @@
 services:
   xray-worker:
-    build: .
+    image: ghcr.io/uwedwa/b-ray-worker:latest
     container_name: xray-worker
     restart: unless-stopped
     ports:
