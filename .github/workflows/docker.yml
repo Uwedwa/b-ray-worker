@@ -6,6 +6,10 @@ on:
     tags: [ 'v*' ]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -45,8 +49,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=cpu
+          cache-to: type=gha,mode=max,scope=cpu
 
   build-cuda:
     runs-on: ubuntu-latest
@@ -66,6 +70,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Extract metadata (CUDA)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/b-ray-worker
+          tags: |
+            type=raw,value=cuda,enable={{is_default_branch}}
+            type=semver,pattern={{version}}-cuda
+
       - name: Build and push CUDA image
         uses: docker/build-push-action@v6
         with:
@@ -73,6 +86,7 @@ jobs:
           file: Dockerfile.cuda
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/b-ray-worker:cuda
-          cache-from: type=gha
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=cuda
           cache-to: type=gha,mode=max,scope=cuda
