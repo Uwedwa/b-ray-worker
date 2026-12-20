@@ -1,6 +1,6 @@
 # b-ray-worker
 
-> **Early Access / Erken Erişim:** This project is in active early-access development. APIs, configuration options, and behavior may change.
+> **Early Access** This project is in active early-access development. APIs, configuration options, and behavior may change.
 
 Dockerized Python worker service providing **face recognition** (InsightFace `buffalo_l` + ONNX Runtime) and **audio/music identification** (ShazamIO + FFmpeg) for the [jellyfin-plugin-b-ray](https://github.com/Uwedwa/jellyfin-plugin-b-ray) plugin.
 
