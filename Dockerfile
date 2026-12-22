@@ -12,8 +12,19 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-RUN python3 -c "from insightface.app import FaceAnalysis; app = FaceAnalysis(name='buffalo_l', providers=['CPUExecutionProvider']); app.prepare(ctx_id=0, det_size=(640, 640))"
+# Do NOT bake pretrained InsightFace weights (e.g. buffalo_l, non-commercial research only)
+# into the redistributed container image. Users select FACE_MODEL (default: buffalo_l)
+# and persist downloaded weights by mounting /app/.insightface.
+ENV INSIGHTFACE_HOME=/app/.insightface
+ENV FACE_MODEL=buffalo_l
+RUN useradd -u 1000 -m -s /usr/sbin/nologin xray && \
+    mkdir -p /app/.insightface /app/cache /app/models && \
+    chown -R xray:xray /app
 
-COPY app.py .
+COPY --chown=xray:xray models/ /app/models/
+RUN pip install --no-cache-dir --force-reinstall "opencv-python-headless>=4.10.0,<5.0.0"
+COPY --chown=xray:xray app.py .
+USER xray
+VOLUME ["/app/.insightface", "/app/cache"]
 EXPOSE 8765
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8765"]
