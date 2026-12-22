@@ -18,7 +18,12 @@ RUN pip3 install --no-cache-dir -r requirements.cuda.txt \
     && pip3 uninstall -y onnxruntime \
     && pip3 install --no-cache-dir --force-reinstall "onnxruntime-gpu>=1.19.0"
 
-# Pre-download InsightFace buffalo_l weights at build time (CPU provider during build)
+# Do NOT bake pretrained InsightFace weights (e.g. buffalo_l, non-commercial research only)
+# into the redistributed container image. Users select FACE_MODEL (default: buffalo_l)
+# and persist downloaded weights by mounting /app/.insightface.
+ENV INSIGHTFACE_HOME=/app/.insightface
+ENV FACE_MODEL=buffalo_l
+RUN mkdir -p /app/.insightface /app/cache
 
 COPY app.py .
 VOLUME ["/app/.insightface", "/app/cache"]
