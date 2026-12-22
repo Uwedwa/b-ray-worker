@@ -1020,7 +1020,11 @@ async def _recognize_music_acrcloud(audio_bytes: bytes) -> Tuple[Optional[Dict[s
             digestmod=hashlib.sha1,
         ).digest()
     ).decode("ascii")
-    url = f"https://{ACRCLOUD_HOST}/v1/identify"
+    clean_host = ACRCLOUD_HOST.strip().rstrip("/")
+    for prefix in ("https://", "http://"):
+        if clean_host.lower().startswith(prefix):
+            clean_host = clean_host[len(prefix):]
+    url = f"https://{clean_host}/v1/identify"
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(
             url,
