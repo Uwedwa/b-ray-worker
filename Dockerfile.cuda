@@ -19,8 +19,8 @@ RUN pip3 install --no-cache-dir -r requirements.cuda.txt \
     && pip3 install --no-cache-dir --force-reinstall "onnxruntime-gpu>=1.19.0"
 
 # Pre-download InsightFace buffalo_l weights at build time (CPU provider during build)
-RUN python3 -c "from insightface.app import FaceAnalysis; app = FaceAnalysis(name='buffalo_l', providers=['CPUExecutionProvider']); app.prepare(ctx_id=-1, det_size=(640, 640))"
 
 COPY app.py .
+VOLUME ["/app/.insightface", "/app/cache"]
 EXPOSE 8765
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8765"]
