@@ -21,11 +21,10 @@ RUN useradd -u 1000 -m -s /usr/sbin/nologin xray && \
     mkdir -p /app/.insightface /app/cache /app/models && \
     chown -R xray:xray /app
 
-COPY --chown=xray:xray models/ /app/models/
 RUN pip install --no-cache-dir --force-reinstall "opencv-python-headless>=4.10.0,<5.0.0"
 COPY --chown=xray:xray app.py .
 COPY --chown=xray:xray worker/ ./worker/
 USER xray
-VOLUME ["/app/.insightface", "/app/cache"]
+VOLUME ["/app/.insightface", "/app/cache", "/app/models"]
 EXPOSE 8765
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8765"]
