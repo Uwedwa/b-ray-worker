@@ -24,6 +24,7 @@ RUN useradd -u 1000 -m -s /usr/sbin/nologin xray && \
 COPY --chown=xray:xray models/ /app/models/
 RUN pip install --no-cache-dir --force-reinstall "opencv-python-headless>=4.10.0,<5.0.0"
 COPY --chown=xray:xray app.py .
+COPY --chown=xray:xray worker/ ./worker/
 USER xray
 VOLUME ["/app/.insightface", "/app/cache"]
 EXPOSE 8765

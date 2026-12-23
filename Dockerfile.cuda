@@ -26,6 +26,7 @@ ENV FACE_MODEL=buffalo_l
 RUN mkdir -p /app/.insightface /app/cache
 
 COPY app.py .
+COPY worker/ ./worker/
 VOLUME ["/app/.insightface", "/app/cache"]
 EXPOSE 8765
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8765"]

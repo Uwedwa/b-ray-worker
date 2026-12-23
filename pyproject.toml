@@ -1,0 +1,13 @@
+[project]
+name = "b-ray-worker"
+version = "0.6.0"
+description = "Face, anime (CCIP), and music recognition worker for Jellyfin B-Ray"
+readme = "README.md"
+requires-python = ">=3.11"
+# Note: Pretrained InsightFace weights (e.g. buffalo_l) are downloaded at runtime
+# and are restricted by their upstream non-commercial research license.
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
