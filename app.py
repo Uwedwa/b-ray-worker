@@ -93,7 +93,7 @@ def _music_circuit_record_failure(now: Optional[float] = None) -> bool:
 CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
 CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
-app = FastAPI(title="Jellyfin X-Ray Worker", version="0.4.0")
+app = FastAPI(title="Jellyfin X-Ray Worker", version="0.5.0")
 face_app: Optional[FaceAnalysis] = None
 anime_cascade: Optional[Any] = None
 anime_det_session: Optional[ort.InferenceSession] = None
@@ -110,9 +110,11 @@ _tmdb_checked_cache: Dict[str, float] = {}
 @app.on_event("startup")
 def load_models() -> None:
     global face_app, anime_cascade, anime_det_session, ccip_feat_session, ccip_metrics_session
-    insightface_root = os.getenv("INSIGHTFACE_HOME", "~/.insightface")
+    insightface_root = os.path.expanduser(os.getenv("INSIGHTFACE_HOME", "~/.insightface"))
     if MODEL_NAME not in ALLOWED_FACE_MODELS:
         raise RuntimeError(f"Unsupported FACE_MODEL '{MODEL_NAME}'. Allowed: {sorted(ALLOWED_FACE_MODELS)}")
+    if MUSIC_PROVIDER not in ("shazamio", "audd", "acrcloud", "none"):
+        print(f"[xray] WARNING: Unsupported MUSIC_PROVIDER '{MUSIC_PROVIDER}'. Music recognition will be skipped until fixed.", flush=True)
     print(
         f"[xray] Loading face model '{MODEL_NAME}' into '{insightface_root}'. "
         "Note: pretrained InsightFace model weights are downloaded from upstream on first run "
@@ -168,6 +170,8 @@ def is_safe_image_url(url: str) -> bool:
         host = parsed.hostname.lower()
         if host in ALLOWED_INTERNAL_IMAGE_HOSTS:
             return True
+        if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+            return False
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
         if not infos:
             return False
@@ -521,6 +525,9 @@ async def _safe_fetch_image(client: httpx.AsyncClient, url: str, timeout_sec: fl
                 cur_url = urljoin(cur_url, loc)
                 continue
             if resp.status_code != 200:
+                return None
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if ctype and not ctype.startswith("image/"):
                 return None
             cl = resp.headers.get("content-length")
             if cl and cl.isdigit() and int(cl) > MAX_IMAGE_BYTES:
@@ -1075,7 +1082,9 @@ async def recognize_music(audio_bytes: Optional[bytes]) -> Tuple[Optional[Dict[s
         else:
             return None, f"UnsupportedMusicProvider:{MUSIC_PROVIDER}"
 
-        if err and err not in ("MissingAuddToken", "MissingAcrCloudCredentials"):
+        if err in ("MissingAuddToken", "MissingAcrCloudCredentials"):
+            return track, err
+        if err:
             opened = _music_circuit_record_failure()
             if opened:
                 print(f"[xray] music[{MUSIC_PROVIDER}] circuit opened for {MUSIC_CIRCUIT_COOLDOWN_SECONDS}s after {err}", flush=True)
@@ -1127,12 +1136,15 @@ async def analyze(
         speaker_hints = json.loads(speaker_hints_json)
         if not isinstance(speaker_hints, list):
             speaker_hints = []
-        speaker_hints = [h for h in speaker_hints if isinstance(h, str)]
+        speaker_hints = [h.strip()[:80] for h in speaker_hints if isinstance(h, str) and h.strip()][:20]
     except json.JSONDecodeError:
         speaker_hints = []
 
     frame_bytes = await _read_limited(frame, MAX_FRAME_BYTES, "frame")
     audio_bytes = await _read_limited(audio, MAX_AUDIO_BYTES, "audio")
+
+    if frame_bytes and mode_norm == "live" and face_app is None:
+        raise HTTPException(status_code=503, detail="Face model is still loading; please retry shortly.")
 
     if mode_norm == "anime":
         face_task = asyncio.create_task(recognize_anime_faces(frame_bytes, cast, speaker_hints))
