@@ -4,7 +4,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
-from worker.security import _read_limited, is_safe_image_url, safe_pid, verify_token
+from worker.security import (
+    _pin_url_to_ip,
+    _read_limited,
+    is_safe_image_url,
+    resolve_safe_image_ips,
+    safe_pid,
+    verify_token,
+)
 
 
 class _FakeUpload:
@@ -90,6 +97,24 @@ def test_safe_pid_preserves_safe_and_hashes_unsafe():
     assert len(traversing) <= 120
     assert safe_pid("x" * 200) != "x" * 200
     assert len(safe_pid("x" * 200)) <= 120
+
+
+def test_resolve_safe_image_ips_and_pinning():
+    with patch("worker.security.socket.getaddrinfo", return_value=_fake_addrinfo("93.184.216.34")):
+        resolved = resolve_safe_image_ips("https://image.tmdb.org/t/p/w342/abc.jpg")
+        assert resolved == ("image.tmdb.org", ["93.184.216.34"])
+        pinned_url, host_header, orig_host = _pin_url_to_ip(
+            "https://image.tmdb.org/t/p/w342/abc.jpg", resolved[1][0]
+        )
+        assert pinned_url == "https://93.184.216.34/t/p/w342/abc.jpg"
+        assert host_header == "image.tmdb.org"
+        assert orig_host == "image.tmdb.org"
+
+    # IPv6 + non-default port
+    pinned_v6, host_v6, orig_v6 = _pin_url_to_ip("http://example.com:8080/a.png?v=1", "2606:2800:220:1:248:1893:25c8:1946")
+    assert pinned_v6 == "http://[2606:2800:220:1:248:1893:25c8:1946]:8080/a.png?v=1"
+    assert host_v6 == "example.com:8080"
+    assert orig_v6 == "example.com"
 
 
 @pytest.mark.asyncio

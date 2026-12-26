@@ -5,8 +5,8 @@ import ipaddress
 import os
 import re
 import socket
-from typing import List, Optional
-from urllib.parse import urljoin, urlparse
+from typing import List, Optional, Tuple
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 from fastapi import HTTPException, UploadFile
@@ -36,46 +36,81 @@ def verify_token(authorization: Optional[str], expected_token: Optional[str] = N
         raise HTTPException(status_code=401, detail="Invalid worker token")
 
 
-def is_safe_image_url(url: str) -> bool:
+def resolve_safe_image_ips(url: str) -> Optional[Tuple[str, List[str]]]:
+    """Validate URL scheme/host and resolve all TCP IPs, rejecting non-global targets.
+
+    Returns (original_hostname, validated_ip_list) on success, or None if blocked/invalid.
+    """
     try:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            return False
+            return None
         host = parsed.hostname.lower()
         if host in ALLOWED_INTERNAL_IMAGE_HOSTS:
-            return True
+            return host, [host]
         if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
-            return False
+            return None
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
         if not infos:
-            return False
+            return None
+        resolved_ips: List[str] = []
         for info in infos:
-            ip = ipaddress.ip_address(info[4][0].split("%")[0])
-            if getattr(ip, "ipv4_mapped", None) is not None:
-                ip = ip.ipv4_mapped
-            elif getattr(ip, "sixtofour", None) is not None:
-                ip = ip.sixtofour
-            elif getattr(ip, "teredo", None) is not None:
-                return False
-            if ip.version == 6 and any(ip in net for net in _BLOCKED_V6_NETS):
-                return False
+            raw_ip = info[4][0].split("%")[0]
+            ip = ipaddress.ip_address(raw_ip)
+            check_ip = ip
+            if getattr(check_ip, "ipv4_mapped", None) is not None:
+                check_ip = check_ip.ipv4_mapped
+            elif getattr(check_ip, "sixtofour", None) is not None:
+                check_ip = check_ip.sixtofour
+            elif getattr(check_ip, "teredo", None) is not None:
+                return None
+            if check_ip.version == 6 and any(check_ip in net for net in _BLOCKED_V6_NETS):
+                return None
             if (
-                not ip.is_global
-                or ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_multicast
-                or ip.is_reserved
-                or ip.is_unspecified
+                not check_ip.is_global
+                or check_ip.is_private
+                or check_ip.is_loopback
+                or check_ip.is_link_local
+                or check_ip.is_multicast
+                or check_ip.is_reserved
+                or check_ip.is_unspecified
             ):
-                return False
-        return True
+                return None
+            if raw_ip not in resolved_ips:
+                resolved_ips.append(raw_ip)
+        return (host, resolved_ips) if resolved_ips else None
     except (OSError, ValueError):
-        return False
+        return None
+
+
+def is_safe_image_url(url: str) -> bool:
+    return resolve_safe_image_ips(url) is not None
+
+
+async def resolve_safe_image_ips_async(url: str) -> Optional[Tuple[str, List[str]]]:
+    return await asyncio.to_thread(resolve_safe_image_ips, url)
 
 
 async def is_safe_image_url_async(url: str) -> bool:
     return await asyncio.to_thread(is_safe_image_url, url)
+
+
+def _pin_url_to_ip(url: str, pinned_ip: str) -> Tuple[str, str, str]:
+    """Rewrite URL netloc to a validated IP literal to prevent DNS rebinding (TOCTOU).
+
+    Returns (pinned_url, host_header_value, original_hostname).
+    """
+    parsed = urlparse(url)
+    orig_host = parsed.hostname or ""
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80
+    host_header = f"[{orig_host}]" if ":" in orig_host else orig_host
+    if port is not None and port != default_port:
+        host_header = f"{host_header}:{port}"
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    new_netloc = f"{ip_host}:{port}" if port is not None else ip_host
+    pinned_url = urlunparse((parsed.scheme, new_netloc, parsed.path, parsed.params, parsed.query, ""))
+    return pinned_url, host_header, orig_host
 
 
 async def _read_limited(upload: Optional[UploadFile], max_bytes: int, field_name: str) -> Optional[bytes]:
@@ -100,9 +135,21 @@ def safe_pid(pid: str) -> str:
 async def _safe_fetch_image(client: httpx.AsyncClient, url: str, timeout_sec: float = 8.0) -> Optional[bytes]:
     cur_url = url
     for _ in range(4):
-        if not await is_safe_image_url_async(cur_url):
+        resolved = await resolve_safe_image_ips_async(cur_url)
+        if not resolved:
             return None
-        async with client.stream("GET", cur_url, timeout=timeout_sec, follow_redirects=False) as resp:
+        _host, ips = resolved
+        pinned_url, host_header, orig_host = _pin_url_to_ip(cur_url, ips[0])
+        req_headers = {"Host": host_header}
+        extensions = {"sni_hostname": orig_host} if urlparse(cur_url).scheme == "https" else None
+        async with client.stream(
+            "GET",
+            pinned_url,
+            headers=req_headers,
+            extensions=extensions,
+            timeout=timeout_sec,
+            follow_redirects=False,
+        ) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location")
                 if not loc:

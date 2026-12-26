@@ -4,7 +4,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 CACHE_DIR = Path(os.getenv("CACHE_DIR", "/app/cache/cast"))
 ANIME_CACHE_DIR = Path(os.getenv("ANIME_CACHE_DIR", "/app/cache/anime_cast"))
@@ -52,6 +52,7 @@ class WorkerState:
     anime_det_session: Optional[Any] = None
     ccip_feat_session: Optional[Any] = None
     ccip_metrics_session: Optional[Any] = None
+    execution_providers: List[str] = field(default_factory=lambda: ["CPUExecutionProvider"])
     shazam: Optional[Any] = None
     shazam_sem: Optional[asyncio.Semaphore] = None
     face_lock: threading.Lock = field(default_factory=threading.Lock)

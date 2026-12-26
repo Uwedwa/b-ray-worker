@@ -25,6 +25,7 @@ from .state import CACHE_DIR, WorkerState
 logger = logging.getLogger("b-ray-worker.faces")
 
 FACE_THRESHOLD = float(os.getenv("FACE_THRESHOLD", "0.32"))
+SELF_LEARN_ENABLED = os.getenv("SELF_LEARN_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 SELF_LEARN_MIN = float(os.getenv("SELF_LEARN_MIN", "0.58"))
 MAX_IMAGE_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", str(4096 * 4096)))
 
@@ -222,7 +223,8 @@ async def recognize_faces(
             pid = str(raw_id).strip()
             margin = (best_score - second_score) if len(cast_embs) >= 2 and second_score > float("-inf") else 0.0
             if (
-                best_refs is not None
+                SELF_LEARN_ENABLED
+                and best_refs is not None
                 and best_refs.shape[0] < MAX_REFS
                 and SELF_LEARN_MIN <= best_score < 0.90
                 and margin >= 0.05

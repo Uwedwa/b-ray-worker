@@ -42,6 +42,26 @@ MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(15 * 1024 * 1024)))
 MAX_CAST_ITEMS = int(os.getenv("MAX_CAST_ITEMS", "250"))
 
 
+def _select_execution_providers() -> list[str]:
+    available = ort.get_available_providers()
+    if "CUDAExecutionProvider" in available:
+        selected = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    else:
+        selected = ["CPUExecutionProvider"]
+    logger.info("ONNX providers available=%s selected=%s", available, selected)
+    return selected
+
+
+def _create_ort_session(model_path: str, providers: list[str]) -> ort.InferenceSession:
+    try:
+        return ort.InferenceSession(model_path, providers=providers)
+    except Exception as exc:
+        if providers != ["CPUExecutionProvider"]:
+            logger.warning("Failed to initialize %s with %s (%s); falling back to CPUExecutionProvider", model_path, providers, exc)
+            return ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        raise
+
+
 def load_models(state: WorkerState) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ANIME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -50,24 +70,36 @@ def load_models(state: WorkerState) -> None:
         raise RuntimeError(f"Unsupported FACE_MODEL '{MODEL_NAME}'. Allowed: {sorted(ALLOWED_FACE_MODELS)}")
     if MUSIC_PROVIDER not in ("shazamio", "audd", "acrcloud", "none"):
         logger.warning("Unsupported MUSIC_PROVIDER '%s'. Music recognition will be skipped until fixed.", MUSIC_PROVIDER)
+    providers = _select_execution_providers()
     logger.info(
-        "Loading face model '%s' into '%s'. Note: pretrained InsightFace weights are subject to upstream non-commercial license.",
+        "Loading face model '%s' into '%s' (providers=%s). Note: pretrained InsightFace weights are subject to upstream non-commercial license.",
         MODEL_NAME,
         insightface_root,
+        providers,
     )
-    face_app = FaceAnalysis(name=MODEL_NAME, root=insightface_root, providers=["CPUExecutionProvider"])
-    face_app.prepare(ctx_id=0, det_size=(640, 640))
+    try:
+        face_app = FaceAnalysis(name=MODEL_NAME, root=insightface_root, providers=providers)
+        face_app.prepare(ctx_id=0 if "CUDAExecutionProvider" in providers else -1, det_size=(640, 640))
+    except Exception as exc:
+        if providers != ["CPUExecutionProvider"]:
+            logger.warning("Failed to initialize FaceAnalysis with %s (%s); falling back to CPUExecutionProvider", providers, exc)
+            providers = ["CPUExecutionProvider"]
+            face_app = FaceAnalysis(name=MODEL_NAME, root=insightface_root, providers=providers)
+            face_app.prepare(ctx_id=-1, det_size=(640, 640))
+        else:
+            raise
     state.face_app = face_app
+    state.execution_providers = providers
     state.shazam = Shazam()
     if ANIME_CASCADE_PATH.exists():
         clf = cv2.CascadeClassifier(str(ANIME_CASCADE_PATH))
         if not clf.empty():
             state.anime_cascade = clf
     if ANIME_DET_PATH.exists():
-        state.anime_det_session = ort.InferenceSession(str(ANIME_DET_PATH), providers=["CPUExecutionProvider"])
+        state.anime_det_session = _create_ort_session(str(ANIME_DET_PATH), providers)
     if CCIP_FEAT_PATH.exists() and CCIP_METRICS_PATH.exists():
-        state.ccip_feat_session = ort.InferenceSession(str(CCIP_FEAT_PATH), providers=["CPUExecutionProvider"])
-        state.ccip_metrics_session = ort.InferenceSession(str(CCIP_METRICS_PATH), providers=["CPUExecutionProvider"])
+        state.ccip_feat_session = _create_ort_session(str(CCIP_FEAT_PATH), providers)
+        state.ccip_metrics_session = _create_ort_session(str(CCIP_METRICS_PATH), providers)
 
 
 @asynccontextmanager
@@ -106,6 +138,7 @@ def health(request: Request) -> Dict[str, Any]:
         "status": "ok",
         "model": MODEL_NAME,
         "music_provider": MUSIC_PROVIDER,
+        "providers": getattr(state, "execution_providers", ["CPUExecutionProvider"]),
         "ready": state.face_app is not None,
         "anime_ready": (
             state.ccip_feat_session is not None
