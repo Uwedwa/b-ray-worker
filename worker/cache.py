@@ -104,7 +104,7 @@ def _append_learn_event(cache_dir: Path, event: Dict[str, Any], max_lines: int =
         p = _history_path(cache_dir)
         lines: List[str] = []
         if p.exists():
-            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
         lines.append(json.dumps(event, separators=(",", ":")))
         if len(lines) > max_lines:
             lines = lines[-max_lines:]

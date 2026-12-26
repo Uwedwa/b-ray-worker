@@ -214,7 +214,7 @@ async def recognize_faces(
             if not matching_refs:
                 continue
             score = max(cosine_sim(f_emb, ref) for ref in matching_refs)
-            cand_pid = str(p.get("id") or f"__idx_{idx}").strip()
+            cand_pid = str(p.get("id") or "").strip() or f"__idx_{idx}"
             prev_best = person_best_scores.get(cand_pid)
             if prev_best is None or score > prev_best:
                 person_best_scores[cand_pid] = score
@@ -235,6 +235,8 @@ async def recognize_faces(
             if raw_id is None:
                 continue
             pid = str(raw_id).strip()
+            if not pid:
+                continue
             margin = (best_score - second_score) if len(person_best_scores) >= 2 and second_score > float("-inf") else 0.0
             if (
                 SELF_LEARN_ENABLED
@@ -255,9 +257,11 @@ async def recognize_faces(
                     str(best_person.get("name") or ""),
                     best_score,
                 )
+                prev_ref_count = int(best_refs.shape[0])
                 if updated is not None:
                     cast_embs[best_idx] = (best_person, updated)
-                    logger.info("learned new angle for %s (%d/%d)", best_person.get("name"), updated.shape[0], MAX_REFS)
+                    if updated.shape[0] > prev_ref_count:
+                        logger.info("learned new angle for %s (%d/%d)", best_person.get("name"), updated.shape[0], MAX_REFS)
 
             conf = round(best_score, 3)
             if pid not in matches or conf > matches[pid]["confidence"]:
@@ -272,21 +276,24 @@ async def recognize_faces(
         elif UNKNOWN_FACES_ENABLED:
             det_score = float(getattr(f, "det_score", 1.0))
             ctx = media_context or {}
-            await asyncio.to_thread(
-                record_unknown_face,
-                state,
-                frame_img,
-                f.bbox,
-                f_emb,
-                det_score,
-                UNKNOWN_CACHE_DIR,
-                str(ctx.get("item_id") or ""),
-                str(ctx.get("title") or ""),
-                ctx.get("timestamp_sec"),
-                str(best_person.get("id") or "") if best_person else "",
-                str(best_person.get("name") or "") if best_person else "",
-                float(best_score) if (best_person and np.isfinite(best_score)) else None,
-            )
+            try:
+                await asyncio.to_thread(
+                    record_unknown_face,
+                    state,
+                    frame_img,
+                    f.bbox,
+                    f_emb,
+                    det_score,
+                    UNKNOWN_CACHE_DIR,
+                    str(ctx.get("item_id") or ""),
+                    str(ctx.get("title") or ""),
+                    ctx.get("timestamp_sec"),
+                    str(best_person.get("id") or "") if best_person else "",
+                    str(best_person.get("name") or "") if best_person else "",
+                    float(best_score) if (best_person and np.isfinite(best_score)) else None,
+                )
+            except OSError as exc:
+                logger.warning("Failed to record unknown face (disk full/read-only?): %s", exc)
 
     logger.info(
         "frame=%dB detected=%d cast=%d cast_embs=%d matches=%d",

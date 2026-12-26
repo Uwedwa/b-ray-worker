@@ -123,7 +123,7 @@ def record_unknown_feedback(
         target = _feedback_path(unknown_dir)
         lines: List[str] = []
         if target.exists():
-            lines = [ln for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            lines = [ln for ln in target.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
         lines.append(json.dumps(entry, separators=(",", ":")))
         if len(lines) > 500:
             lines = lines[-500:]
@@ -137,7 +137,7 @@ def record_unknown_feedback(
             if os.path.exists(tmp_name):
                 os.remove(tmp_name)
         return True
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         logger.warning("Failed to record unknown feedback: %s", exc)
         return False
 
@@ -496,40 +496,51 @@ def assign_unknown_cluster(
         memory_action = "saved"
         prev_count = 0
         with state.ref_write_lock:
-            existing = load_cached_refs(pid, cache_dir, expected_dim=cluster_refs.shape[1])
-            prev_count = int(existing.shape[0]) if existing is not None else 0
-            if norm_reason in SKIP_NPY_REASONS:
+            raw_existing = load_cached_refs(pid, cache_dir)
+            if raw_existing is not None and raw_existing.shape[1] != cluster_refs.shape[1]:
+                existing = raw_existing
                 saved_to_npy = False
-                memory_action = "skipped_blur"
-                merged = existing if existing is not None else np.empty((0, cluster_refs.shape[1]), dtype=np.float32)
-            elif existing is None:
-                merged = cluster_refs[:MAX_REFS]
-                saved_to_npy = save_cached_refs(pid, merged, cache_dir)
-                memory_action = "hard_example_saved" if norm_reason in HARD_EXAMPLE_REASONS else "saved"
+                merged = raw_existing
+                memory_action = "skipped_dim_mismatch"
+                logger.warning(
+                    "Skipping .npy append for %s -> %s: dimension mismatch (existing=%d, cluster=%d)",
+                    cluster_id, pid, raw_existing.shape[1], cluster_refs.shape[1],
+                )
             else:
-                if norm_reason in HARD_EXAMPLE_REASONS:
-                    # Force-include hard angle/lighting/makeup examples in actor memory (up to MAX_REFS)
-                    if MAX_REFS <= 1:
+                existing = raw_existing
+                prev_count = int(existing.shape[0]) if existing is not None else 0
+                if norm_reason in SKIP_NPY_REASONS:
+                    saved_to_npy = False
+                    memory_action = "skipped_blur"
+                    merged = existing if existing is not None else np.empty((0, cluster_refs.shape[1]), dtype=np.float32)
+                elif existing is None:
+                    merged = cluster_refs[:MAX_REFS]
+                    saved_to_npy = save_cached_refs(pid, merged, cache_dir)
+                    memory_action = "hard_example_saved" if norm_reason in HARD_EXAMPLE_REASONS else "saved"
+                else:
+                    if norm_reason in HARD_EXAMPLE_REASONS:
+                        # Force-include hard angle/lighting/makeup examples in actor memory (up to MAX_REFS)
+                        if MAX_REFS <= 1:
+                            saved_to_npy = False
+                            merged = existing
+                            memory_action = "skipped_full"
+                        else:
+                            combined = np.vstack([existing, cluster_refs])
+                            if combined.shape[0] > MAX_REFS:
+                                # Keep base ref [0] + most recent hard examples
+                                combined = np.vstack([combined[:1], combined[-(MAX_REFS - 1):]])
+                            saved_to_npy = save_cached_refs(pid, combined, cache_dir)
+                            merged = combined if saved_to_npy else existing
+                            memory_action = "hard_example_saved"
+                    elif existing.shape[0] >= MAX_REFS:
                         saved_to_npy = False
                         merged = existing
                         memory_action = "skipped_full"
                     else:
-                        combined = np.vstack([existing, cluster_refs])
-                        if combined.shape[0] > MAX_REFS:
-                            # Keep base ref [0] + most recent hard examples
-                            combined = np.vstack([combined[:1], combined[-(MAX_REFS - 1):]])
+                        combined = np.vstack([existing, cluster_refs])[:MAX_REFS]
                         saved_to_npy = save_cached_refs(pid, combined, cache_dir)
                         merged = combined if saved_to_npy else existing
-                        memory_action = "hard_example_saved"
-                elif existing.shape[0] >= MAX_REFS:
-                    saved_to_npy = False
-                    merged = existing
-                    memory_action = "skipped_full"
-                else:
-                    combined = np.vstack([existing, cluster_refs])[:MAX_REFS]
-                    saved_to_npy = save_cached_refs(pid, combined, cache_dir)
-                    merged = combined if saved_to_npy else existing
-                    memory_action = "saved"
+                        memory_action = "saved"
             if saved_to_npy:
                 _append_learn_event(
                     cache_dir,
@@ -543,7 +554,7 @@ def assign_unknown_cluster(
                         "reason": norm_reason or None,
                     },
                 )
-        if norm_reason not in SKIP_NPY_REASONS and memory_action != "skipped_full" and not saved_to_npy:
+        if norm_reason not in SKIP_NPY_REASONS and memory_action not in ("skipped_full", "skipped_dim_mismatch") and not saved_to_npy:
             index[cluster_id] = prev_meta
             try:
                 _save_index(unknown_dir, index)

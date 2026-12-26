@@ -169,6 +169,22 @@ def health(request: Request) -> Dict[str, Any]:
     }
 
 
+@app.middleware("http")
+async def _early_auth_and_size_guard(request: Request, call_next):
+    if request.url.path == "/analyze" and request.method == "POST":
+        try:
+            verify_token(request.headers.get("authorization"))
+        except HTTPException as exc:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        cl = request.headers.get("content-length")
+        max_total = MAX_FRAME_BYTES + MAX_AUDIO_BYTES + (2 * 1024 * 1024)
+        if cl and cl.isdigit() and int(cl) > max_total:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+    return await call_next(request)
+
+
 @app.post("/analyze")
 async def analyze(
     request: Request,
