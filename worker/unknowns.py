@@ -24,6 +24,99 @@ UNKNOWN_MIN_FACE_PX = max(24, int(os.getenv("UNKNOWN_MIN_FACE_PX", "56")))
 UNKNOWN_MIN_DET_SCORE = float(os.getenv("UNKNOWN_MIN_DET_SCORE", "0.65"))
 
 _CLUSTER_ID_RE = re.compile(r"^unk_[a-f0-9]{6,24}$")
+ALLOWED_FEEDBACK_REASONS = ("blur", "angle", "lighting", "occluded", "makeup", "extra", "false_positive", "other")
+_MAX_APPEARANCES = 5
+
+
+def _normalize_reason(reason: Optional[str]) -> str:
+    r = (reason or "").strip().lower()
+    return r if r in ALLOWED_FEEDBACK_REASONS else ""
+
+
+def _feedback_path(unknown_dir: Path) -> Path:
+    return unknown_dir / "feedback.jsonl"
+
+
+def record_unknown_feedback(
+    state: WorkerState,
+    cluster_id: str,
+    action: str,
+    reason: str = "",
+    person_id: str = "",
+    person_name: str = "",
+    item_id: str = "",
+    title: str = "",
+    timestamp_sec: Optional[int] = None,
+    unknown_dir: Path = UNKNOWN_CACHE_DIR,
+) -> bool:
+    norm_reason = _normalize_reason(reason)
+    if not norm_reason:
+        return False
+    entry = {
+        "ts": int(time.time()),
+        "cluster_id": cluster_id,
+        "action": action,
+        "reason": norm_reason,
+        "person_id": (person_id or "").strip()[:128] or None,
+        "person_name": (person_name or "").strip()[:120] or None,
+        "item_id": (item_id or "").strip()[:64] or None,
+        "title": (title or "").strip()[:160] or None,
+        "timestamp_sec": int(timestamp_sec) if timestamp_sec is not None and timestamp_sec >= 0 else None,
+    }
+    try:
+        unknown_dir.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(entry, separators=(",", ":")) + "\n"
+        with open(_feedback_path(unknown_dir), "a", encoding="utf-8") as f:
+            f.write(line)
+        return True
+    except OSError as exc:
+        logger.warning("Failed to record unknown feedback: %s", exc)
+        return False
+
+
+def get_unknown_feedback_summary(unknown_dir: Path = UNKNOWN_CACHE_DIR, limit: int = 50) -> Dict[str, Any]:
+    p = _feedback_path(unknown_dir)
+    if not p.exists():
+        return {"total": 0, "by_reason": {}, "recent": []}
+    by_reason: Dict[str, int] = {}
+    recent: List[Dict[str, Any]] = []
+    total = 0
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {"total": 0, "by_reason": {}, "recent": []}
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        total += 1
+        r = str(obj.get("reason") or "other")
+        by_reason[r] = by_reason.get(r, 0) + 1
+        recent.append(obj)
+    recent = recent[-max(1, min(200, int(limit))):]
+    recent.reverse()
+    return {"total": total, "by_reason": by_reason, "recent": recent}
+
+
+def _merge_appearance(meta: Dict[str, Any], item_id: str, title: str, timestamp_sec: Optional[int]) -> None:
+    if not item_id and not title:
+        return
+    clean_id = (item_id or "").strip()[:64]
+    clean_title = (title or "").strip()[:160]
+    clean_ts = int(timestamp_sec) if timestamp_sec is not None and timestamp_sec >= 0 else None
+    apps = meta.get("appearances")
+    if not isinstance(apps, list):
+        apps = []
+    key = (clean_id, clean_ts)
+    if not any((a.get("item_id", ""), a.get("timestamp_sec")) == key for a in apps if isinstance(a, dict)):
+        apps.append({"item_id": clean_id, "title": clean_title, "timestamp_sec": clean_ts})
+        meta["appearances"] = apps[-_MAX_APPEARANCES:]
 
 
 def is_valid_cluster_id(cluster_id: str) -> bool:
@@ -115,6 +208,9 @@ def record_unknown_face(
     emb: np.ndarray,
     det_score: float = 1.0,
     unknown_dir: Path = UNKNOWN_CACHE_DIR,
+    item_id: str = "",
+    title: str = "",
+    timestamp_sec: Optional[int] = None,
 ) -> Optional[str]:
     """Record an unmatched face embedding and cluster it into the Unknown Faces pool."""
     if not UNKNOWN_FACES_ENABLED or emb is None or emb.ndim != 1 or not np.isfinite(emb).all():
@@ -171,6 +267,10 @@ def record_unknown_face(
                 updated = np.vstack([best_refs, emb_f32])[:UNKNOWN_MAX_REFS]
                 _save_npy_atomic(unknown_dir / f"{best_cid}.npy", updated)
                 state.unknown_embs_cache[f"{unknown_dir}:{best_cid}"] = updated
+            clean_id = (item_id or "").strip()[:64]
+            clean_title = (title or "").strip()[:160]
+            clean_ts = int(timestamp_sec) if timestamp_sec is not None and timestamp_sec >= 0 else None
+            _merge_appearance(meta, clean_id, clean_title, clean_ts)
             # Refresh thumbnail if new crop has better quality
             if quality > float(meta.get("best_quality", 0.0)):
                 jpg = _crop_face_jpeg(img, bbox)
@@ -178,6 +278,18 @@ def record_unknown_face(
                     _save_bytes_atomic(unknown_dir / f"{best_cid}.jpg", jpg)
                     meta["best_quality"] = round(quality, 1)
                     meta["has_image"] = True
+                    if clean_id:
+                        meta["item_id"] = clean_id
+                    if clean_title:
+                        meta["title"] = clean_title
+                    if clean_ts is not None:
+                        meta["timestamp_sec"] = clean_ts
+            elif not meta.get("item_id") and clean_id:
+                meta["item_id"] = clean_id
+                if clean_title:
+                    meta["title"] = clean_title
+                if clean_ts is not None:
+                    meta["timestamp_sec"] = clean_ts
             _save_index(unknown_dir, index)
             return best_cid
 
@@ -195,6 +307,9 @@ def record_unknown_face(
         if jpg:
             _save_bytes_atomic(unknown_dir / f"{cid}.jpg", jpg)
             has_img = True
+        clean_id = (item_id or "").strip()[:64]
+        clean_title = (title or "").strip()[:160]
+        clean_ts = int(timestamp_sec) if timestamp_sec is not None and timestamp_sec >= 0 else None
         index[cid] = {
             "id": cid,
             "count": 1,
@@ -202,6 +317,10 @@ def record_unknown_face(
             "last_seen": now_ts,
             "best_quality": round(quality, 1),
             "has_image": has_img,
+            "item_id": clean_id or None,
+            "title": clean_title or None,
+            "timestamp_sec": clean_ts,
+            "appearances": [{"item_id": clean_id, "title": clean_title, "timestamp_sec": clean_ts}] if (clean_id or clean_title) else [],
             "assigned_to": None,
             "assigned_name": None,
         }
@@ -243,6 +362,7 @@ def assign_unknown_cluster(
     target_name: str = "",
     unknown_dir: Path = UNKNOWN_CACHE_DIR,
     cache_dir: Path = CACHE_DIR,
+    reason: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Assign an unknown face cluster to a known actor, enriching their .npy cache."""
     pid = (target_pid or "").strip()
@@ -277,12 +397,25 @@ def assign_unknown_cluster(
                     fp.unlink()
                 except OSError:
                     pass
+        fb_saved = record_unknown_feedback(
+            state,
+            cluster_id,
+            "assign",
+            reason=reason,
+            person_id=pid,
+            person_name=meta["assigned_name"] or "",
+            item_id=str(meta.get("item_id") or ""),
+            title=str(meta.get("title") or ""),
+            timestamp_sec=meta.get("timestamp_sec"),
+            unknown_dir=unknown_dir,
+        )
         return {
             "cluster_id": cluster_id,
             "person_id": pid,
             "person_name": meta["assigned_name"],
             "total_refs": int(merged.shape[0]),
             "max_refs": MAX_REFS,
+            "feedback_recorded": fb_saved,
         }
 
 
@@ -290,13 +423,25 @@ def delete_unknown_cluster(
     state: WorkerState,
     cluster_id: str,
     unknown_dir: Path = UNKNOWN_CACHE_DIR,
+    reason: str = "",
 ) -> bool:
     if not is_valid_cluster_id(cluster_id):
         return False
     with state.unknown_lock:
         index = _load_index(unknown_dir)
-        if cluster_id not in index:
+        meta = index.get(cluster_id)
+        if meta is None:
             return False
+        record_unknown_feedback(
+            state,
+            cluster_id,
+            "dismiss",
+            reason=reason,
+            item_id=str(meta.get("item_id") or ""),
+            title=str(meta.get("title") or ""),
+            timestamp_sec=meta.get("timestamp_sec"),
+            unknown_dir=unknown_dir,
+        )
         index.pop(cluster_id, None)
         state.unknown_embs_cache.pop(f"{unknown_dir}:{cluster_id}", None)
         _save_index(unknown_dir, index)

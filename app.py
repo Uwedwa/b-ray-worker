@@ -31,6 +31,8 @@ from worker.unknowns import (
     assign_unknown_cluster,
     delete_unknown_cluster,
     get_unknown_thumbnail_path,
+    ALLOWED_FEEDBACK_REASONS,
+    get_unknown_feedback_summary,
     list_unknown_clusters,
 )
 from worker.state import (
@@ -177,6 +179,9 @@ async def analyze(
     mode: str = Form("live"),
     speaker_hints_json: str = Form("[]"),
     media_key: str = Form(""),
+    item_id: str = Form(""),
+    title: str = Form(""),
+    timestamp_sec: Optional[int] = Form(None),
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     verify_token(authorization)
@@ -223,7 +228,12 @@ async def analyze(
     elif mode_norm == "anime":
         face_task = asyncio.create_task(recognize_anime_faces(state, frame_bytes, cast, speaker_hints))
     else:
-        face_task = asyncio.create_task(recognize_faces(state, frame_bytes, cast, tmdb_api_key))
+        media_ctx = {
+            "item_id": item_id.strip()[:64],
+            "title": title.strip()[:160],
+            "timestamp_sec": int(timestamp_sec) if timestamp_sec is not None and timestamp_sec >= 0 else None,
+        }
+        face_task = asyncio.create_task(recognize_faces(state, frame_bytes, cast, tmdb_api_key, media_ctx))
     music_task = asyncio.create_task(recognize_music(state, audio_bytes))
     try:
         actors, (music, music_error) = await asyncio.gather(face_task, music_task)
@@ -249,6 +259,7 @@ async def analyze(
 class AssignUnknownRequest(BaseModel):
     person_id: str
     person_name: str = ""
+    reason: str = ""
 
 
 @app.get("/unknown-faces")
@@ -292,21 +303,33 @@ async def assign_unknown_face(
         body.person_name,
         UNKNOWN_CACHE_DIR,
         CACHE_DIR,
+        body.reason,
     )
     if res is None:
         raise HTTPException(status_code=404, detail="Unknown face cluster not found or invalid person_id")
     return {"ok": True, **res}
 
 
+@app.get("/unknown-faces/feedback")
+async def get_unknown_feedback(
+    limit: int = 50,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    verify_token(authorization)
+    summary = await asyncio.to_thread(get_unknown_feedback_summary, UNKNOWN_CACHE_DIR, limit)
+    return {"allowed_reasons": list(ALLOWED_FEEDBACK_REASONS), **summary}
+
+
 @app.delete("/unknown-faces/{cluster_id}")
 async def remove_unknown_face(
     cluster_id: str,
     request: Request,
+    reason: str = "",
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     verify_token(authorization)
     state = _get_state(request)
-    deleted = await asyncio.to_thread(delete_unknown_cluster, state, cluster_id, UNKNOWN_CACHE_DIR)
+    deleted = await asyncio.to_thread(delete_unknown_cluster, state, cluster_id, UNKNOWN_CACHE_DIR, reason)
     if not deleted:
         raise HTTPException(status_code=404, detail="Unknown face cluster not found")
     return {"ok": True, "cluster_id": cluster_id}

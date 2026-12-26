@@ -20,7 +20,7 @@ from .cache import (
     save_refs_locked,
 )
 from .security import _safe_fetch_image
-from .state import CACHE_DIR, WorkerState
+from .state import CACHE_DIR, UNKNOWN_CACHE_DIR, WorkerState
 from .unknowns import UNKNOWN_FACES_ENABLED, record_unknown_face
 
 logger = logging.getLogger("b-ray-worker.faces")
@@ -173,6 +173,7 @@ async def recognize_faces(
     frame_bytes: Optional[bytes],
     cast: List[Dict[str, Any]],
     tmdb_api_key: Optional[str],
+    media_context: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     if state.face_app is None or not frame_bytes or not cast:
         return []
@@ -262,7 +263,19 @@ async def recognize_faces(
                 }
         elif UNKNOWN_FACES_ENABLED:
             det_score = float(getattr(f, "det_score", 1.0))
-            await asyncio.to_thread(record_unknown_face, state, frame_img, f.bbox, f_emb, det_score)
+            ctx = media_context or {}
+            await asyncio.to_thread(
+                record_unknown_face,
+                state,
+                frame_img,
+                f.bbox,
+                f_emb,
+                det_score,
+                UNKNOWN_CACHE_DIR,
+                str(ctx.get("item_id") or ""),
+                str(ctx.get("title") or ""),
+                ctx.get("timestamp_sec"),
+            )
 
     logger.info(
         "frame=%dB detected=%d cast=%d cast_embs=%d matches=%d",
