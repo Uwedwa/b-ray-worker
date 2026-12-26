@@ -150,8 +150,8 @@ def get_unknown_feedback_summary(unknown_dir: Path = UNKNOWN_CACHE_DIR, limit: i
     recent: List[Dict[str, Any]] = []
     total = 0
     try:
-        lines = p.read_text(encoding="utf-8").splitlines()
-    except OSError:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, UnicodeDecodeError):
         return {"total": 0, "by_reason": {}, "recent": []}
     for ln in lines:
         ln = ln.strip()

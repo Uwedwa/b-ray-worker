@@ -298,10 +298,10 @@ def _score_anime_faces_sync(
         best_person, best_refs = cast_embs[best_idx]
 
         # Compute ambiguity margin strictly from raw CCIP distances across distinct person_ids
-        best_pid_norm = str(best_person.get("id") or f"__idx_{best_idx}").strip()
+        best_pid_norm = str(best_person.get("id") or "").strip() or f"__idx_{best_idx}"
         other_raw = [
             item[1] for item in scored
-            if str(cast_embs[item[2]][0].get("id") or f"__idx_{item[2]}").strip() != best_pid_norm
+            if (str(cast_embs[item[2]][0].get("id") or "").strip() or f"__idx_{item[2]}") != best_pid_norm
         ]
         raw_second = min(other_raw) if other_raw else 999.0
         raw_margin = raw_second - best_raw
@@ -322,7 +322,7 @@ def _score_anime_faces_sync(
             if (
                 SELF_LEARN_ENABLED
                 and append_ref_fn is not None
-                and len(cast_embs) >= 2
+                and bool(other_raw)
                 and best_refs is not None
                 and best_refs.shape[0] < eff_max_refs
                 and 0.06 <= best_raw <= 0.16
@@ -331,10 +331,12 @@ def _score_anime_faces_sync(
                 base_dist = float(best_dists[0])
                 nearest_dist = best_raw
                 if base_dist <= 0.16 and nearest_dist > 0.06:
+                    prev_ref_count = int(best_refs.shape[0])
                     updated = append_ref_fn(pid, f_emb)
                     if updated is not None:
                         cast_embs[best_idx] = (best_person, updated)
-                        logger.info("self-learned %s refs=%d dist=%.3f margin=%.3f", pid, updated.shape[0], best_raw, raw_margin)
+                        if updated.shape[0] > prev_ref_count:
+                            logger.info("self-learned %s refs=%d dist=%.3f margin=%.3f", pid, updated.shape[0], best_raw, raw_margin)
 
             if pid not in matches or conf > matches[pid]["confidence"]:
                 matches[pid] = {

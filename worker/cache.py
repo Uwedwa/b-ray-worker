@@ -131,7 +131,7 @@ def get_learn_history(
         return []
     out: List[Dict[str, Any]] = []
     try:
-        for ln in p.read_text(encoding="utf-8").splitlines():
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
             if not ln.strip():
                 continue
             try:

@@ -169,20 +169,78 @@ def health(request: Request) -> Dict[str, Any]:
     }
 
 
-@app.middleware("http")
-async def _early_auth_and_size_guard(request: Request, call_next):
-    if request.url.path == "/analyze" and request.method == "POST":
-        try:
-            verify_token(request.headers.get("authorization"))
-        except HTTPException as exc:
-            from fastapi.responses import JSONResponse
-            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-        cl = request.headers.get("content-length")
-        max_total = MAX_FRAME_BYTES + MAX_AUDIO_BYTES + (2 * 1024 * 1024)
-        if cl and cl.isdigit() and int(cl) > max_total:
-            from fastapi.responses import JSONResponse
-            return JSONResponse(status_code=413, content={"detail": "Request payload too large"})
-    return await call_next(request)
+class _EarlyAuthAndSizeMiddleware:
+    """Pure ASGI middleware to reject unauthenticated or oversized POST /analyze before multipart buffering."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = (scope.get("path") or "").rstrip("/")
+            method = (scope.get("method") or "").upper()
+            if path == "/analyze" and method == "POST":
+                from fastapi.responses import JSONResponse
+                headers: Dict[str, str] = {}
+                for k, v in (scope.get("headers") or []):
+                    name = k.decode("latin-1").lower()
+                    val = v.decode("latin-1")
+                    if name == "authorization" and name in headers:
+                        resp = JSONResponse(status_code=400, content={"detail": "Duplicate Authorization header"})
+                        await resp(scope, receive, send)
+                        return
+                    headers.setdefault(name, val)
+                try:
+                    verify_token(headers.get("authorization"))
+                except HTTPException as exc:
+                    resp = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+                    await resp(scope, receive, send)
+                    return
+
+                max_total = MAX_FRAME_BYTES + MAX_AUDIO_BYTES + (2 * 1024 * 1024)
+                cl = (headers.get("content-length") or "").strip()
+                if cl and cl.isdigit() and int(cl) > max_total:
+                    resp = JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+                    await resp(scope, receive, send)
+                    return
+
+                # Buffer chunks up to max_total to enforce a hard limit even on Transfer-Encoding: chunked
+                chunks = []
+                total_received = 0
+                while True:
+                    message = await receive()
+                    if message.get("type") == "http.disconnect":
+                        return
+                    body = message.get("body", b"")
+                    total_received += len(body)
+                    if total_received > max_total:
+                        resp = JSONResponse(status_code=413, content={"detail": "Request payload too large"})
+                        await resp(scope, receive, send)
+                        return
+                    chunks.append(body)
+                    if not message.get("more_body", False):
+                        break
+
+                full_body = b"".join(chunks)
+                chunks.clear()
+                sent_body = False
+
+                async def _replay_receive():
+                    nonlocal sent_body, full_body
+                    if not sent_body:
+                        sent_body = True
+                        body = full_body
+                        full_body = b""
+                        return {"type": "http.request", "body": body, "more_body": False}
+                    return await receive()
+
+                await self.app(scope, _replay_receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_EarlyAuthAndSizeMiddleware)
 
 
 @app.post("/analyze")
