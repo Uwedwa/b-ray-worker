@@ -509,16 +509,18 @@ def assign_unknown_cluster(
             else:
                 if norm_reason in HARD_EXAMPLE_REASONS:
                     # Force-include hard angle/lighting/makeup examples in actor memory (up to MAX_REFS)
-                    combined = np.vstack([existing, cluster_refs])
-                    if combined.shape[0] > MAX_REFS:
-                        if MAX_REFS <= 1:
-                            combined = combined[:1]
-                        else:
+                    if MAX_REFS <= 1:
+                        saved_to_npy = False
+                        merged = existing
+                        memory_action = "skipped_full"
+                    else:
+                        combined = np.vstack([existing, cluster_refs])
+                        if combined.shape[0] > MAX_REFS:
                             # Keep base ref [0] + most recent hard examples
                             combined = np.vstack([combined[:1], combined[-(MAX_REFS - 1):]])
-                    saved_to_npy = save_cached_refs(pid, combined, cache_dir)
-                    merged = combined if saved_to_npy else existing
-                    memory_action = "hard_example_saved"
+                        saved_to_npy = save_cached_refs(pid, combined, cache_dir)
+                        merged = combined if saved_to_npy else existing
+                        memory_action = "hard_example_saved"
                 elif existing.shape[0] >= MAX_REFS:
                     saved_to_npy = False
                     merged = existing

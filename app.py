@@ -6,7 +6,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
 
-os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(4096 * 4096))
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", os.getenv("MAX_IMAGE_PIXELS", str(4096 * 4096)))
 
 import cv2
 import onnxruntime as ort

@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlparse, urlunparse
 import httpx
 from fastapi import HTTPException, UploadFile
 
-WORKER_TOKEN = os.getenv("XRAY_WORKER_TOKEN", "")
+WORKER_TOKEN = os.getenv("XRAY_WORKER_TOKEN", "").strip()
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
 ALLOWED_INTERNAL_IMAGE_HOSTS = {
     h.strip().lower()
@@ -29,7 +29,7 @@ _BLOCKED_V6_NETS = (
 
 
 def verify_token(authorization: Optional[str], expected_token: Optional[str] = None) -> None:
-    token = WORKER_TOKEN if expected_token is None else expected_token
+    token = (WORKER_TOKEN if expected_token is None else expected_token).strip()
     if not token:
         raise HTTPException(status_code=500, detail="Worker token not configured")
     expected = f"Bearer {token}"
@@ -147,42 +147,51 @@ async def _safe_fetch_image(client: httpx.AsyncClient, url: str, timeout_sec: fl
         if not resolved:
             return None
         _host, ips = resolved
-        pinned_url, host_header, orig_host = _pin_url_to_ip(cur_url, ips[0])
-        req_headers = {"Host": host_header}
-        extensions = {"sni_hostname": orig_host} if urlparse(cur_url).scheme == "https" else None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        async with client.stream(
-            "GET",
-            pinned_url,
-            headers=req_headers,
-            extensions=extensions,
-            timeout=remaining,
-            follow_redirects=False,
-        ) as resp:
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location")
-                if not loc:
-                    return None
-                cur_url = urljoin(cur_url, loc)
+        last_conn_err = None
+        for ip in ips:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            pinned_url, host_header, orig_host = _pin_url_to_ip(cur_url, ip)
+            req_headers = {"Host": host_header}
+            extensions = {"sni_hostname": orig_host} if urlparse(cur_url).scheme == "https" else None
+            try:
+                async with client.stream(
+                    "GET",
+                    pinned_url,
+                    headers=req_headers,
+                    extensions=extensions,
+                    timeout=remaining,
+                    follow_redirects=False,
+                ) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            return None
+                        cur_url = urljoin(cur_url, loc)
+                        last_conn_err = None
+                        break
+                    if resp.status_code != 200:
+                        return None
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if ctype and not ctype.startswith("image/"):
+                        return None
+                    cl = resp.headers.get("content-length")
+                    if cl and cl.isdigit() and int(cl) > MAX_IMAGE_BYTES:
+                        return None
+                    chunks: List[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        if time.monotonic() > deadline:
+                            return None
+                        total += len(chunk)
+                        if total > MAX_IMAGE_BYTES:
+                            return None
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_conn_err = exc
                 continue
-            if resp.status_code != 200:
-                return None
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if ctype and not ctype.startswith("image/"):
-                return None
-            cl = resp.headers.get("content-length")
-            if cl and cl.isdigit() and int(cl) > MAX_IMAGE_BYTES:
-                return None
-            chunks: List[bytes] = []
-            total = 0
-            async for chunk in resp.aiter_bytes():
-                if time.monotonic() > deadline:
-                    return None
-                total += len(chunk)
-                if total > MAX_IMAGE_BYTES:
-                    return None
-                chunks.append(chunk)
-            return b"".join(chunks)
+        if last_conn_err is not None:
+            return None
     return None

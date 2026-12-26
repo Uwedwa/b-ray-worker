@@ -161,8 +161,7 @@ async def get_cast_embeddings(
                 extra, ok = await fetch_tmdb_refs(state, client, tmdb_id, tmdb_api_key, base_emb)
             mark_tmdb_checked(state, f"{pid}:{tmdb_id}", 86400 if ok else 120)
             refs.extend(extra)
-        merged = np.vstack(refs[:MAX_REFS])
-        merged = await asyncio.to_thread(merge_and_save_refs_locked, state, pid, merged, refs[1:], CACHE_DIR)
+        merged = await asyncio.to_thread(merge_and_save_refs_locked, state, pid, np.atleast_2d(base_emb), refs[1:], CACHE_DIR)
         return merged
     except Exception:
         mark_no_face(state, pid, 300)

@@ -31,8 +31,10 @@ def load_cached_refs(pid: str, cache_dir: Path = CACHE_DIR, expected_dim: Option
     if not cache_file.exists():
         return None
     try:
-        arr = np.load(cache_file, allow_pickle=False)
-        arr = np.atleast_2d(arr.astype(np.float32))
+        raw = np.load(cache_file, allow_pickle=False)
+        if raw.ndim not in (1, 2):
+            return None
+        arr = np.atleast_2d(raw.astype(np.float32))
         if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
             return None
         if not np.isfinite(arr).all():
@@ -84,6 +86,8 @@ def merge_and_save_refs_locked(
             if isinstance(e, np.ndarray) and e.ndim == 1 and e.shape[0] == cur.shape[1] and np.isfinite(e).all()
         ]
         if not valid_extra:
+            if disk_cur is None:
+                save_cached_refs(pid, cur, cache_dir)
             return cur
         merged = np.vstack([cur, *valid_extra])[:MAX_REFS]
         save_cached_refs(pid, merged, cache_dir)
