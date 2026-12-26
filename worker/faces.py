@@ -275,6 +275,9 @@ async def recognize_faces(
                 str(ctx.get("item_id") or ""),
                 str(ctx.get("title") or ""),
                 ctx.get("timestamp_sec"),
+                str(best_person.get("id") or "") if best_person else "",
+                str(best_person.get("name") or "") if best_person else "",
+                float(best_score) if (best_person and np.isfinite(best_score)) else None,
             )
 
     logger.info(

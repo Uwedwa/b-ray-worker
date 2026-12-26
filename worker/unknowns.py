@@ -25,6 +25,51 @@ UNKNOWN_MIN_DET_SCORE = float(os.getenv("UNKNOWN_MIN_DET_SCORE", "0.65"))
 
 _CLUSTER_ID_RE = re.compile(r"^unk_[a-f0-9]{6,24}$")
 ALLOWED_FEEDBACK_REASONS = ("blur", "angle", "lighting", "occluded", "makeup", "extra", "false_positive", "other")
+HARD_EXAMPLE_REASONS = ("angle", "lighting", "makeup", "occluded")
+SKIP_NPY_REASONS = ("blur",)
+IGNORE_ON_DISMISS_REASONS = ("false_positive", "extra")
+IGNORED_SIM_THRESHOLD = float(os.getenv("UNKNOWN_IGNORED_SIM", "0.72"))
+IGNORED_MAX_REFS = max(50, int(os.getenv("UNKNOWN_IGNORED_MAX", "500")))
+
+
+def _ignored_path(unknown_dir: Path) -> Path:
+    return unknown_dir / "ignored_faces.npy"
+
+
+def _load_ignored_embs(unknown_dir: Path) -> Optional[np.ndarray]:
+    p = _ignored_path(unknown_dir)
+    if not p.exists():
+        return None
+    try:
+        arr = np.atleast_2d(np.load(p, allow_pickle=False).astype(np.float32))
+        if arr.ndim != 2 or arr.shape[0] <= 0 or not np.isfinite(arr).all():
+            return None
+        return arr
+    except Exception:
+        return None
+
+
+def _is_ignored_face(unknown_dir: Path, emb: np.ndarray) -> bool:
+    ignored = _load_ignored_embs(unknown_dir)
+    if ignored is None:
+        return False
+    return any(cosine_sim(emb, r) >= IGNORED_SIM_THRESHOLD for r in ignored if r.shape == emb.shape)
+
+
+def _add_ignored_embs(unknown_dir: Path, embs: np.ndarray) -> int:
+    if embs is None or embs.size == 0:
+        return 0
+    arr = np.atleast_2d(embs.astype(np.float32))
+    existing = _load_ignored_embs(unknown_dir)
+    if existing is not None and existing.shape[1] == arr.shape[1]:
+        merged = np.vstack([existing, arr])
+    else:
+        merged = arr
+    if merged.shape[0] > IGNORED_MAX_REFS:
+        merged = merged[-IGNORED_MAX_REFS:]
+    unknown_dir.mkdir(parents=True, exist_ok=True)
+    _save_npy_atomic(_ignored_path(unknown_dir), merged)
+    return int(merged.shape[0])
 _MAX_APPEARANCES = 5
 
 
@@ -211,6 +256,9 @@ def record_unknown_face(
     item_id: str = "",
     title: str = "",
     timestamp_sec: Optional[int] = None,
+    closest_id: str = "",
+    closest_name: str = "",
+    closest_score: Optional[float] = None,
 ) -> Optional[str]:
     """Record an unmatched face embedding and cluster it into the Unknown Faces pool."""
     if not UNKNOWN_FACES_ENABLED or emb is None or emb.ndim != 1 or not np.isfinite(emb).all():
@@ -227,6 +275,8 @@ def record_unknown_face(
     emb_f32 = emb.astype(np.float32)
 
     with state.unknown_lock:
+        if _is_ignored_face(unknown_dir, emb_f32):
+            return None
         unknown_dir.mkdir(parents=True, exist_ok=True)
         index = _load_index(unknown_dir)
 
@@ -271,6 +321,12 @@ def record_unknown_face(
             clean_title = (title or "").strip()[:160]
             clean_ts = int(timestamp_sec) if timestamp_sec is not None and timestamp_sec >= 0 else None
             _merge_appearance(meta, clean_id, clean_title, clean_ts)
+            if closest_name and closest_score is not None and np.isfinite(closest_score):
+                prev_score = meta.get("closest_score")
+                if prev_score is None or float(closest_score) > float(prev_score):
+                    meta["closest_id"] = (closest_id or "").strip()[:128] or None
+                    meta["closest_name"] = closest_name.strip()[:120]
+                    meta["closest_score"] = round(float(closest_score), 3)
             # Refresh thumbnail if new crop has better quality
             if quality > float(meta.get("best_quality", 0.0)):
                 jpg = _crop_face_jpeg(img, bbox)
@@ -322,6 +378,9 @@ def record_unknown_face(
             "timestamp_sec": clean_ts,
             "appearances": [{"item_id": clean_id, "title": clean_title, "timestamp_sec": clean_ts}] if (clean_id or clean_title) else [],
             "assigned_to": None,
+            "closest_id": ((closest_id or "").strip()[:128] or None) if closest_name else None,
+            "closest_name": (closest_name.strip()[:120] if closest_name else None),
+            "closest_score": (round(float(closest_score), 3) if (closest_name and closest_score is not None and np.isfinite(closest_score)) else None),
             "assigned_name": None,
         }
         _save_index(unknown_dir, index)
@@ -376,14 +435,33 @@ def assign_unknown_cluster(
         npy_path = unknown_dir / f"{cluster_id}.npy"
         if not npy_path.exists():
             return None
+        norm_reason = _normalize_reason(reason)
         cluster_refs = np.atleast_2d(np.load(npy_path, allow_pickle=False).astype(np.float32))
         existing = load_cached_refs(pid, cache_dir, expected_dim=cluster_refs.shape[1])
-        if existing is None:
+        saved_to_npy = True
+        memory_action = "saved"
+        if norm_reason in SKIP_NPY_REASONS:
+            saved_to_npy = False
+            memory_action = "skipped_blur"
+            merged = existing if existing is not None else np.empty((0, cluster_refs.shape[1]), dtype=np.float32)
+        elif existing is None:
             merged = cluster_refs[:MAX_REFS]
             save_refs_locked(state, pid, merged, cache_dir)
+            memory_action = "hard_example_saved" if norm_reason in HARD_EXAMPLE_REASONS else "saved"
         else:
             extras = [r for r in cluster_refs]
-            merged = merge_and_save_refs_locked(state, pid, existing, extras, cache_dir)
+            if norm_reason in HARD_EXAMPLE_REASONS:
+                # Force-include the hard angle/lighting/makeup example in actor memory (up to MAX_REFS)
+                combined = np.vstack([existing, extras[0]])
+                if combined.shape[0] > MAX_REFS:
+                    # Keep base ref [0] + most recent hard examples
+                    combined = np.vstack([combined[:1], combined[-(MAX_REFS - 1):]])
+                save_refs_locked(state, pid, combined, cache_dir)
+                merged = combined
+                memory_action = "hard_example_saved"
+            else:
+                merged = merge_and_save_refs_locked(state, pid, existing, extras, cache_dir)
+                memory_action = "saved"
         meta["assigned_to"] = pid
         meta["assigned_name"] = (target_name or "").strip()[:120] or None
         meta["assigned_at"] = int(time.time())
@@ -416,6 +494,8 @@ def assign_unknown_cluster(
             "total_refs": int(merged.shape[0]),
             "max_refs": MAX_REFS,
             "feedback_recorded": fb_saved,
+            "saved_to_npy": saved_to_npy,
+            "memory_action": memory_action,
         }
 
 
@@ -432,6 +512,15 @@ def delete_unknown_cluster(
         meta = index.get(cluster_id)
         if meta is None:
             return False
+        norm_reason = _normalize_reason(reason)
+        if norm_reason in IGNORE_ON_DISMISS_REASONS:
+            npy_fp = unknown_dir / f"{cluster_id}.npy"
+            if npy_fp.exists():
+                try:
+                    arr = np.atleast_2d(np.load(npy_fp, allow_pickle=False).astype(np.float32))
+                    _add_ignored_embs(unknown_dir, arr)
+                except Exception as exc:
+                    logger.debug("Failed to add %s to ignored_faces.npy: %s", cluster_id, exc)
         record_unknown_feedback(
             state,
             cluster_id,
