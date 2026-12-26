@@ -204,9 +204,22 @@ def is_no_face_cached(state: WorkerState, pid: str) -> bool:
     return True
 
 
+def _prune_ttl_dict(d: Dict[str, float], max_entries: int = 5000) -> None:
+    if len(d) <= max_entries:
+        return
+    now = time.monotonic()
+    expired = [k for k, exp in list(d.items()) if now > exp]
+    for k in expired:
+        d.pop(k, None)
+    if len(d) > max_entries:
+        # Drop oldest ~25% by expiration timestamp instead of clearing all entries at once
+        drop_count = max(1, len(d) // 4)
+        for k, _ in sorted(list(d.items()), key=lambda kv: kv[1])[:drop_count]:
+            d.pop(k, None)
+
+
 def mark_no_face(state: WorkerState, pid: str, ttl_seconds: int = NO_FACE_TTL_SECONDS) -> None:
-    if len(state.no_face_cache) > 5000:
-        state.no_face_cache.clear()
+    _prune_ttl_dict(state.no_face_cache)
     state.no_face_cache[pid] = time.monotonic() + ttl_seconds
 
 
@@ -221,6 +234,5 @@ def is_tmdb_checked(state: WorkerState, key: str) -> bool:
 
 
 def mark_tmdb_checked(state: WorkerState, key: str, ttl_seconds: int = 86400) -> None:
-    if len(state.tmdb_checked_cache) > 5000:
-        state.tmdb_checked_cache.clear()
+    _prune_ttl_dict(state.tmdb_checked_cache)
     state.tmdb_checked_cache[key] = time.monotonic() + ttl_seconds
