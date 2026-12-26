@@ -206,21 +206,28 @@ async def recognize_faces(
         best_idx = -1
         best_person = None
         best_refs = None
+        best_pid_norm = ""
         best_score = float("-inf")
-        second_score = float("-inf")
+        person_best_scores: Dict[str, float] = {}
         for idx, (p, p_refs) in enumerate(cast_embs):
             matching_refs = [ref for ref in p_refs if ref.shape == f_emb.shape]
             if not matching_refs:
                 continue
             score = max(cosine_sim(f_emb, ref) for ref in matching_refs)
+            cand_pid = str(p.get("id") or f"__idx_{idx}").strip()
+            prev_best = person_best_scores.get(cand_pid)
+            if prev_best is None or score > prev_best:
+                person_best_scores[cand_pid] = score
             if score > best_score:
-                second_score = best_score
                 best_score = score
                 best_idx = idx
                 best_person = p
                 best_refs = p_refs
-            elif score > second_score:
-                second_score = score
+                best_pid_norm = cand_pid
+        second_score = max(
+            (s for k, s in person_best_scores.items() if k != best_pid_norm),
+            default=float("-inf"),
+        )
 
         logger.debug("face_candidate=%s score=%.3f", best_person.get("name") if best_person else None, best_score)
         if best_person and best_score >= FACE_THRESHOLD:
@@ -228,13 +235,14 @@ async def recognize_faces(
             if raw_id is None:
                 continue
             pid = str(raw_id).strip()
-            margin = (best_score - second_score) if len(cast_embs) >= 2 and second_score > float("-inf") else 0.0
+            margin = (best_score - second_score) if len(person_best_scores) >= 2 and second_score > float("-inf") else 0.0
             if (
                 SELF_LEARN_ENABLED
                 and best_refs is not None
                 and best_refs.shape[0] < MAX_REFS
                 and SELF_LEARN_MIN <= best_score < 0.90
                 and margin >= 0.05
+                and best_refs[0].shape == f_emb.shape
                 and cosine_sim(f_emb, best_refs[0]) >= 0.45
             ):
                 updated = await asyncio.to_thread(

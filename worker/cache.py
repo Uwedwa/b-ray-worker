@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import tempfile
 import time
@@ -10,7 +11,9 @@ import numpy as np
 from .security import safe_pid
 from .state import CACHE_DIR, NO_FACE_TTL_SECONDS, WorkerState
 
-MAX_REFS = int(os.getenv("MAX_FACE_REFS", "5"))
+logger = logging.getLogger("b-ray-worker.cache")
+
+MAX_REFS = max(1, int(os.getenv("MAX_FACE_REFS", "5")))
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -36,8 +39,9 @@ def load_cached_refs(pid: str, cache_dir: Path = CACHE_DIR, expected_dim: Option
         return None
 
 
-def save_cached_refs(pid: str, refs: np.ndarray, cache_dir: Path = CACHE_DIR) -> None:
+def save_cached_refs(pid: str, refs: np.ndarray, cache_dir: Path = CACHE_DIR) -> bool:
     try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
         spid = safe_pid(pid)
         target = cache_dir / f"{spid}.npy"
         fd, tmp_name = tempfile.mkstemp(prefix=f".{spid}_", suffix=".npy", dir=str(cache_dir))
@@ -46,16 +50,18 @@ def save_cached_refs(pid: str, refs: np.ndarray, cache_dir: Path = CACHE_DIR) ->
             with open(tmp_name, "wb") as f:
                 np.save(f, np.atleast_2d(refs.astype(np.float32)))
             os.replace(tmp_name, target)
+            return True
         finally:
             if os.path.exists(tmp_name):
                 os.remove(tmp_name)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to save cached refs for %s: %s", pid, exc)
+        return False
 
 
-def save_refs_locked(state: WorkerState, pid: str, refs: np.ndarray, cache_dir: Path = CACHE_DIR) -> None:
+def save_refs_locked(state: WorkerState, pid: str, refs: np.ndarray, cache_dir: Path = CACHE_DIR) -> bool:
     with state.ref_write_lock:
-        save_cached_refs(pid, refs, cache_dir)
+        return save_cached_refs(pid, refs, cache_dir)
 
 
 def merge_and_save_refs_locked(
@@ -144,7 +150,8 @@ def rollback_last_ref(
             return None
         prev_count = int(current.shape[0])
         trimmed = current[:-1]
-        save_cached_refs(pid, trimmed, cache_dir)
+        if not save_cached_refs(pid, trimmed, cache_dir):
+            return None
         new_count = int(trimmed.shape[0])
         event = {
             "ts": int(time.time()),
@@ -166,26 +173,29 @@ def append_cached_ref_safe(
     person_name: str = "",
     score: Optional[float] = None,
 ) -> Optional[np.ndarray]:
+    if not isinstance(new_emb, np.ndarray) or new_emb.ndim != 1 or not np.isfinite(new_emb).all():
+        return None
     with state.ref_write_lock:
         current = load_cached_refs(pid, cache_dir)
         if current is None:
             return None
         if current.shape[0] >= MAX_REFS:
             return current
-        if current.shape[1] != new_emb.shape[-1]:
+        if current.shape[1] != new_emb.shape[0]:
             return current
         if dedup_sim is not None and any(cosine_sim(new_emb, ref) >= dedup_sim for ref in current):
             return current
         prev_count = int(current.shape[0])
-        updated = np.vstack([current, new_emb])[:MAX_REFS]
-        save_cached_refs(pid, updated, cache_dir)
+        updated = np.vstack([current, new_emb.astype(np.float32)])[:MAX_REFS]
+        if not save_cached_refs(pid, updated, cache_dir):
+            return current
         _append_learn_event(
             cache_dir,
             {
                 "ts": int(time.time()),
                 "person_id": str(pid).strip(),
                 "person_name": (person_name or "").strip()[:120] or None,
-                "score": round(float(score), 3) if score is not None else None,
+                "score": round(float(score), 3) if score is not None and np.isfinite(score) else None,
                 "prev_count": prev_count,
                 "new_count": int(updated.shape[0]),
                 "source": "self_learn",

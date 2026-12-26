@@ -296,9 +296,13 @@ def _score_anime_faces_sync(
         best_adj, best_raw, best_idx, best_dists = scored[0]
         best_person, best_refs = cast_embs[best_idx]
 
-        # Compute ambiguity margin strictly from raw CCIP distances so speaker_hints don't fabricate margins
-        raw_sorted = sorted(item[1] for item in scored)
-        raw_second = raw_sorted[1] if len(raw_sorted) > 1 else 999.0
+        # Compute ambiguity margin strictly from raw CCIP distances across distinct person_ids
+        best_pid_norm = str(best_person.get("id") or f"__idx_{best_idx}").strip()
+        other_raw = [
+            item[1] for item in scored
+            if str(cast_embs[item[2]][0].get("id") or f"__idx_{item[2]}").strip() != best_pid_norm
+        ]
+        raw_second = min(other_raw) if other_raw else 999.0
         raw_margin = raw_second - best_raw
 
         if logger.isEnabledFor(logging.DEBUG):

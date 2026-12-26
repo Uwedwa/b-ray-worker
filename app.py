@@ -215,7 +215,17 @@ async def analyze(
 
     frame_dhash = None
     cached_actors = None
-    scope_key = f"{mode_norm}:{media_key.strip()[:80]}" if media_key.strip() else ""
+    mk = media_key.strip()
+    if mk:
+        import hashlib
+        mk_hash = hashlib.sha256(mk.encode("utf-8")).hexdigest()[:16]
+        if mode_norm == "anime" and speaker_hints:
+            sh_hash = hashlib.sha256("\n".join(sorted(speaker_hints)).encode("utf-8")).hexdigest()[:8]
+            scope_key = f"{mode_norm}:{mk_hash}:{sh_hash}"
+        else:
+            scope_key = f"{mode_norm}:{mk_hash}"
+    else:
+        scope_key = ""
     if FRAME_SKIP_ENABLED and frame_bytes and scope_key:
         frame_dhash = await asyncio.to_thread(compute_dhash, frame_bytes)
         cached_actors = state.frame_cache.lookup(scope_key, frame_dhash)
@@ -245,7 +255,7 @@ async def analyze(
 
     if not frame_skipped:
         actors = annotate_low_confidence(actors)
-        if FRAME_SKIP_ENABLED and scope_key and frame_dhash is not None:
+        if FRAME_SKIP_ENABLED and scope_key and frame_dhash is not None and (actors or cast):
             state.frame_cache.store(scope_key, frame_dhash, actors)
 
     return {
@@ -294,12 +304,15 @@ async def assign_unknown_face(
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     verify_token(authorization)
+    pid = body.person_id.strip()
+    if not pid or len(pid) > 128:
+        raise HTTPException(status_code=400, detail="Invalid person_id length")
     state = _get_state(request)
     res = await asyncio.to_thread(
         assign_unknown_cluster,
         state,
         cluster_id,
-        body.person_id,
+        pid,
         body.person_name,
         UNKNOWN_CACHE_DIR,
         CACHE_DIR,
@@ -307,6 +320,7 @@ async def assign_unknown_face(
     )
     if res is None:
         raise HTTPException(status_code=404, detail="Unknown face cluster not found or invalid person_id")
+    state.frame_cache.clear()
     return {"ok": True, **res}
 
 
@@ -360,4 +374,5 @@ async def rollback_person_ref(
     res = await asyncio.to_thread(rollback_last_ref, state, pid, CACHE_DIR)
     if res is None:
         raise HTTPException(status_code=409, detail="No learned embedding available to roll back (base ref preserved)")
+    state.frame_cache.clear()
     return {"ok": True, **res}

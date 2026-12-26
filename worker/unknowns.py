@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 
-from .cache import MAX_REFS, cosine_sim, load_cached_refs, merge_and_save_refs_locked, save_refs_locked
+from .cache import MAX_REFS, _append_learn_event, cosine_sim, load_cached_refs, save_cached_refs
 from .state import CACHE_DIR, UNKNOWN_CACHE_DIR, WorkerState
 
 logger = logging.getLogger("b-ray-worker.unknowns")
@@ -61,7 +61,14 @@ def _add_ignored_embs(unknown_dir: Path, embs: np.ndarray) -> int:
         return 0
     arr = np.atleast_2d(embs.astype(np.float32))
     existing = _load_ignored_embs(unknown_dir)
-    if existing is not None and existing.shape[1] == arr.shape[1]:
+    if existing is not None:
+        if existing.shape[1] != arr.shape[1]:
+            logger.warning(
+                "Ignoring dimension mismatch for ignored_faces.npy (existing=%d, new=%d); preserving existing blocklist",
+                existing.shape[1],
+                arr.shape[1],
+            )
+            return int(existing.shape[0])
         merged = np.vstack([existing, arr])
     else:
         merged = arr
@@ -276,7 +283,7 @@ def record_unknown_face(
     """Record an unmatched face embedding and cluster it into the Unknown Faces pool."""
     if not UNKNOWN_FACES_ENABLED or emb is None or emb.ndim != 1 or not np.isfinite(emb).all():
         return None
-    if det_score < UNKNOWN_MIN_DET_SCORE:
+    if not np.isfinite(det_score) or det_score < UNKNOWN_MIN_DET_SCORE:
         return None
     bw = float(bbox[2] - bbox[0]) if bbox is not None and len(bbox) >= 4 else 0.0
     bh = float(bbox[3] - bbox[1]) if bbox is not None and len(bbox) >= 4 else 0.0
@@ -369,34 +376,47 @@ def record_unknown_face(
 
         cid = f"unk_{secrets.token_hex(6)}"
         new_arr = np.atleast_2d(emb_f32)
-        _save_npy_atomic(unknown_dir / f"{cid}.npy", new_arr)
-        state.unknown_embs_cache[f"{unknown_dir}:{cid}"] = new_arr
         jpg = _crop_face_jpeg(img, bbox)
         has_img = False
-        if jpg:
-            _save_bytes_atomic(unknown_dir / f"{cid}.jpg", jpg)
-            has_img = True
         clean_id = (item_id or "").strip()[:64]
         clean_title = (title or "").strip()[:160]
         clean_ts = int(timestamp_sec) if timestamp_sec is not None and timestamp_sec >= 0 else None
-        index[cid] = {
-            "id": cid,
-            "count": 1,
-            "first_seen": now_ts,
-            "last_seen": now_ts,
-            "best_quality": round(quality, 1),
-            "has_image": has_img,
-            "item_id": clean_id or None,
-            "title": clean_title or None,
-            "timestamp_sec": clean_ts,
-            "appearances": [{"item_id": clean_id, "title": clean_title, "timestamp_sec": clean_ts}] if (clean_id or clean_title) else [],
-            "assigned_to": None,
-            "closest_id": ((closest_id or "").strip()[:128] or None) if closest_name else None,
-            "closest_name": (closest_name.strip()[:120] if closest_name else None),
-            "closest_score": (round(float(closest_score), 3) if (closest_name and closest_score is not None and np.isfinite(closest_score)) else None),
-            "assigned_name": None,
-        }
-        _save_index(unknown_dir, index)
+        npy_file = unknown_dir / f"{cid}.npy"
+        jpg_file = unknown_dir / f"{cid}.jpg"
+        try:
+            _save_npy_atomic(npy_file, new_arr)
+            if jpg:
+                _save_bytes_atomic(jpg_file, jpg)
+                has_img = True
+            index[cid] = {
+                "id": cid,
+                "count": 1,
+                "first_seen": now_ts,
+                "last_seen": now_ts,
+                "best_quality": round(quality, 1),
+                "has_image": has_img,
+                "item_id": clean_id or None,
+                "title": clean_title or None,
+                "timestamp_sec": clean_ts,
+                "appearances": [{"item_id": clean_id, "title": clean_title, "timestamp_sec": clean_ts}] if (clean_id or clean_title) else [],
+                "assigned_to": None,
+                "closest_id": ((closest_id or "").strip()[:128] or None) if closest_name else None,
+                "closest_name": (closest_name.strip()[:120] if closest_name else None),
+                "closest_score": (round(float(closest_score), 3) if (closest_name and closest_score is not None and np.isfinite(closest_score)) else None),
+                "assigned_name": None,
+            }
+            _save_index(unknown_dir, index)
+        except Exception:
+            index.pop(cid, None)
+            state.unknown_embs_cache.pop(f"{unknown_dir}:{cid}", None)
+            for fp in (npy_file, jpg_file):
+                try:
+                    if fp.exists():
+                        fp.unlink()
+                except OSError:
+                    pass
+            raise
+        state.unknown_embs_cache[f"{unknown_dir}:{cid}"] = new_arr
         return cid
 
 
@@ -438,7 +458,7 @@ def assign_unknown_cluster(
 ) -> Optional[Dict[str, Any]]:
     """Assign an unknown face cluster to a known actor, enriching their .npy cache."""
     pid = (target_pid or "").strip()
-    if not is_valid_cluster_id(cluster_id) or not pid:
+    if not is_valid_cluster_id(cluster_id) or not pid or len(pid) > 128:
         return None
     with state.unknown_lock:
         index = _load_index(unknown_dir)
@@ -455,31 +475,51 @@ def assign_unknown_cluster(
             return None
         if cluster_refs.ndim != 2 or cluster_refs.shape[0] <= 0 or not np.isfinite(cluster_refs).all():
             return None
-        existing = load_cached_refs(pid, cache_dir, expected_dim=cluster_refs.shape[1])
         saved_to_npy = True
         memory_action = "saved"
-        if norm_reason in SKIP_NPY_REASONS:
-            saved_to_npy = False
-            memory_action = "skipped_blur"
-            merged = existing if existing is not None else np.empty((0, cluster_refs.shape[1]), dtype=np.float32)
-        elif existing is None:
-            merged = cluster_refs[:MAX_REFS]
-            save_refs_locked(state, pid, merged, cache_dir)
-            memory_action = "hard_example_saved" if norm_reason in HARD_EXAMPLE_REASONS else "saved"
-        else:
-            extras = [r for r in cluster_refs]
-            if norm_reason in HARD_EXAMPLE_REASONS:
-                # Force-include the hard angle/lighting/makeup example in actor memory (up to MAX_REFS)
-                combined = np.vstack([existing, extras[0]])
-                if combined.shape[0] > MAX_REFS:
-                    # Keep base ref [0] + most recent hard examples
-                    combined = np.vstack([combined[:1], combined[-(MAX_REFS - 1):]])
-                save_refs_locked(state, pid, combined, cache_dir)
-                merged = combined
-                memory_action = "hard_example_saved"
+        prev_count = 0
+        with state.ref_write_lock:
+            existing = load_cached_refs(pid, cache_dir, expected_dim=cluster_refs.shape[1])
+            prev_count = int(existing.shape[0]) if existing is not None else 0
+            if norm_reason in SKIP_NPY_REASONS:
+                saved_to_npy = False
+                memory_action = "skipped_blur"
+                merged = existing if existing is not None else np.empty((0, cluster_refs.shape[1]), dtype=np.float32)
+            elif existing is None:
+                merged = cluster_refs[:MAX_REFS]
+                saved_to_npy = save_cached_refs(pid, merged, cache_dir)
+                memory_action = "hard_example_saved" if norm_reason in HARD_EXAMPLE_REASONS else "saved"
             else:
-                merged = merge_and_save_refs_locked(state, pid, existing, extras, cache_dir)
-                memory_action = "saved"
+                if norm_reason in HARD_EXAMPLE_REASONS:
+                    # Force-include hard angle/lighting/makeup examples in actor memory (up to MAX_REFS)
+                    combined = np.vstack([existing, cluster_refs])
+                    if combined.shape[0] > MAX_REFS:
+                        if MAX_REFS <= 1:
+                            combined = combined[:1]
+                        else:
+                            # Keep base ref [0] + most recent hard examples
+                            combined = np.vstack([combined[:1], combined[-(MAX_REFS - 1):]])
+                    saved_to_npy = save_cached_refs(pid, combined, cache_dir)
+                    merged = combined if saved_to_npy else existing
+                    memory_action = "hard_example_saved"
+                else:
+                    combined = np.vstack([existing, cluster_refs])[:MAX_REFS]
+                    saved_to_npy = save_cached_refs(pid, combined, cache_dir)
+                    merged = combined if saved_to_npy else existing
+                    memory_action = "saved"
+            if saved_to_npy:
+                _append_learn_event(
+                    cache_dir,
+                    {
+                        "ts": int(time.time()),
+                        "person_id": pid,
+                        "person_name": (target_name or "").strip()[:120] or None,
+                        "prev_count": prev_count,
+                        "new_count": int(merged.shape[0]),
+                        "source": "assign_unknown",
+                        "reason": norm_reason or None,
+                    },
+                )
         meta["assigned_to"] = pid
         meta["assigned_name"] = (target_name or "").strip()[:120] or None
         meta["assigned_at"] = int(time.time())
