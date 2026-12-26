@@ -52,7 +52,9 @@ async def _recognize_music_shazamio(state: WorkerState, audio_bytes: bytes) -> T
         if not track:
             return None, None
         if isinstance(track, dict):
-            images = track.get("images") or {}
+            images = track.get("images")
+            if not isinstance(images, dict):
+                images = {}
             return {
                 "title": track.get("title"),
                 "artist": track.get("subtitle"),
@@ -86,9 +88,11 @@ async def _recognize_music_audd(audio_bytes: bytes) -> Tuple[Optional[Dict[str, 
         )
         resp.raise_for_status()
         payload = resp.json()
+    if not isinstance(payload, dict):
+        return None, "InvalidAuddResponse"
     if payload.get("status") != "success":
-        err = payload.get("error") or {}
-        return None, str(err.get("error_message") or "AuddError")
+        err = payload.get("error")
+        return None, str(err.get("error_message") if isinstance(err, dict) else (err or "AuddError"))
     result = payload.get("result")
     if not isinstance(result, dict):
         return None, None
@@ -146,18 +150,23 @@ async def _recognize_music_acrcloud(audio_bytes: bytes) -> Tuple[Optional[Dict[s
         )
         resp.raise_for_status()
         payload = resp.json()
-    status = payload.get("status") or {}
+    if not isinstance(payload, dict):
+        return None, "InvalidAcrCloudResponse"
+    status = payload.get("status")
+    if not isinstance(status, dict):
+        return None, "InvalidAcrCloudStatus"
     code = status.get("code")
     if code == 1001:  # no result
         return None, None
     if code != 0:
         return None, str(status.get("msg") or f"AcrCloudCode{code}")
-    music_list = (payload.get("metadata") or {}).get("music") or []
-    if not music_list:
+    metadata = payload.get("metadata")
+    music_list = metadata.get("music") if isinstance(metadata, dict) else None
+    if not isinstance(music_list, list) or not music_list or not isinstance(music_list[0], dict):
         return None, None
     top = music_list[0]
-    artists = top.get("artists") or []
-    artist_name = artists[0].get("name") if artists and isinstance(artists[0], dict) else None
+    artists = top.get("artists")
+    artist_name = artists[0].get("name") if isinstance(artists, list) and artists and isinstance(artists[0], dict) else None
     return {
         "title": top.get("title"),
         "artist": artist_name,

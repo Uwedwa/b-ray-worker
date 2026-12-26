@@ -17,8 +17,13 @@ MAX_REFS = max(1, int(os.getenv("MAX_FACE_REFS", "5")))
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    return float(np.dot(a, b) / denom) if denom > 0 else 0.0
+    af = np.asarray(a, dtype=np.float64)
+    bf = np.asarray(b, dtype=np.float64)
+    denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+    if not np.isfinite(denom) or denom <= 0:
+        return 0.0
+    val = float(np.dot(af, bf) / denom)
+    return val if np.isfinite(val) else 0.0
 
 
 def load_cached_refs(pid: str, cache_dir: Path = CACHE_DIR, expected_dim: Optional[int] = None) -> Optional[np.ndarray]:

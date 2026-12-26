@@ -219,11 +219,13 @@ async def analyze(
     if mk:
         import hashlib
         mk_hash = hashlib.sha256(mk.encode("utf-8")).hexdigest()[:16]
+        cast_ids = sorted(str(p.get("id") or "") for p in cast if isinstance(p, dict))
+        cast_hash = hashlib.sha256("\n".join(cast_ids).encode("utf-8")).hexdigest()[:8]
         if mode_norm == "anime" and speaker_hints:
             sh_hash = hashlib.sha256("\n".join(sorted(speaker_hints)).encode("utf-8")).hexdigest()[:8]
-            scope_key = f"{mode_norm}:{mk_hash}:{sh_hash}"
+            scope_key = f"{mode_norm}:{mk_hash}:{cast_hash}:{sh_hash}"
         else:
-            scope_key = f"{mode_norm}:{mk_hash}"
+            scope_key = f"{mode_norm}:{mk_hash}:{cast_hash}"
     else:
         scope_key = ""
     if FRAME_SKIP_ENABLED and frame_bytes and scope_key:
@@ -255,7 +257,7 @@ async def analyze(
 
     if not frame_skipped:
         actors = annotate_low_confidence(actors)
-        if FRAME_SKIP_ENABLED and scope_key and frame_dhash is not None and (actors or cast):
+        if FRAME_SKIP_ENABLED and scope_key and frame_dhash is not None and actors:
             state.frame_cache.store(scope_key, frame_dhash, actors)
 
     return {

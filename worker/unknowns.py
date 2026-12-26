@@ -520,6 +520,9 @@ def assign_unknown_cluster(
                         "reason": norm_reason or None,
                     },
                 )
+        if norm_reason not in SKIP_NPY_REASONS and not saved_to_npy:
+            logger.warning("Aborting unknown face assign for %s -> %s: failed to save .npy", cluster_id, pid)
+            return None
         meta["assigned_to"] = pid
         meta["assigned_name"] = (target_name or "").strip()[:120] or None
         meta["assigned_at"] = int(time.time())

@@ -7,7 +7,9 @@ services:
       - "8790:8765"
     volumes:
       - ./cache:/app/cache
+      - ./insightface:/app/.insightface
+      - ./models:/app/models
     environment:
       - XRAY_WORKER_TOKEN=${XRAY_WORKER_TOKEN:?XRAY_WORKER_TOKEN must be set}
-      - INSIGHTFACE_MODEL=buffalo_l
+      - FACE_MODEL=buffalo_l
       - FACE_THRESHOLD=0.32

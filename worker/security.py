@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import socket
+import time
 from typing import List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -44,6 +45,9 @@ def resolve_safe_image_ips(url: str, allow_internal: bool = True) -> Optional[Tu
     try:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return None
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
             return None
         host = parsed.hostname.lower()
         if allow_internal and host in ALLOWED_INTERNAL_IMAGE_HOSTS:
@@ -134,7 +138,11 @@ def safe_pid(pid: str) -> str:
 
 async def _safe_fetch_image(client: httpx.AsyncClient, url: str, timeout_sec: float = 8.0) -> Optional[bytes]:
     cur_url = url
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
     for hop in range(4):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
         resolved = await resolve_safe_image_ips_async(cur_url, allow_internal=(hop == 0))
         if not resolved:
             return None
@@ -142,12 +150,15 @@ async def _safe_fetch_image(client: httpx.AsyncClient, url: str, timeout_sec: fl
         pinned_url, host_header, orig_host = _pin_url_to_ip(cur_url, ips[0])
         req_headers = {"Host": host_header}
         extensions = {"sni_hostname": orig_host} if urlparse(cur_url).scheme == "https" else None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
         async with client.stream(
             "GET",
             pinned_url,
             headers=req_headers,
             extensions=extensions,
-            timeout=timeout_sec,
+            timeout=remaining,
             follow_redirects=False,
         ) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
@@ -167,6 +178,8 @@ async def _safe_fetch_image(client: httpx.AsyncClient, url: str, timeout_sec: fl
             chunks: List[bytes] = []
             total = 0
             async for chunk in resp.aiter_bytes():
+                if time.monotonic() > deadline:
+                    return None
                 total += len(chunk)
                 if total > MAX_IMAGE_BYTES:
                     return None

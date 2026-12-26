@@ -21,10 +21,13 @@ RUN useradd -u 1000 -m -s /usr/sbin/nologin xray && \
     mkdir -p /app/.insightface /app/cache /app/models && \
     chown -R xray:xray /app
 
-RUN pip install --no-cache-dir --force-reinstall "opencv-python-headless>=4.10.0,<5.0.0"
+RUN pip uninstall -y opencv-python && \
+    pip install --no-cache-dir --no-deps --force-reinstall "opencv-python-headless>=4.10.0,<5.0.0"
 COPY --chown=xray:xray app.py .
 COPY --chown=xray:xray worker/ ./worker/
 USER xray
 VOLUME ["/app/.insightface", "/app/cache", "/app/models"]
 EXPOSE 8765
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=4)"
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8765"]
