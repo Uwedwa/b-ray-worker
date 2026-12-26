@@ -6,8 +6,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .optimization import FrameSimilarityCache
+
 CACHE_DIR = Path(os.getenv("CACHE_DIR", "/app/cache/cast"))
 ANIME_CACHE_DIR = Path(os.getenv("ANIME_CACHE_DIR", "/app/cache/anime_cast"))
+UNKNOWN_CACHE_DIR = Path(os.getenv("UNKNOWN_CACHE_DIR", "/app/cache/unknown_faces"))
 ANIME_CASCADE_PATH = Path("/app/models/lbpcascade_animeface.xml")
 ANIME_DET_PATH = Path("/app/models/anime_face_detect_v1.4_n.onnx")
 CCIP_FEAT_PATH = Path("/app/models/ccip_feat.onnx")
@@ -58,8 +61,10 @@ class WorkerState:
     face_lock: threading.Lock = field(default_factory=threading.Lock)
     anime_lock: threading.Lock = field(default_factory=threading.Lock)
     ref_write_lock: threading.Lock = field(default_factory=threading.Lock)
+    unknown_lock: threading.Lock = field(default_factory=threading.Lock)
     no_face_cache: Dict[str, float] = field(default_factory=dict)
     tmdb_checked_cache: Dict[str, float] = field(default_factory=dict)
+    frame_cache: FrameSimilarityCache = field(default_factory=FrameSimilarityCache)
     music_breaker: MusicCircuitBreaker = field(
         default_factory=lambda: MusicCircuitBreaker(
             fail_threshold=max(1, int(os.getenv("MUSIC_CIRCUIT_FAIL_THRESHOLD", "3"))),

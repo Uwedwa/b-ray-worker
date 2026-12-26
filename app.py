@@ -11,13 +11,28 @@ os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(4096 * 4096))
 import cv2
 import onnxruntime as ort
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
 from insightface.app import FaceAnalysis
+from pydantic import BaseModel
 from shazamio import Shazam
 
 from worker.anime import recognize_anime_faces
+from worker.cache import get_learn_history, rollback_last_ref
 from worker.faces import recognize_faces
 from worker.music import MUSIC_PROVIDER, recognize_music
+from worker.optimization import (
+    FRAME_SKIP_ENABLED,
+    annotate_low_confidence,
+    compute_dhash,
+)
 from worker.security import _read_limited, verify_token
+from worker.unknowns import (
+    UNKNOWN_FACES_ENABLED,
+    assign_unknown_cluster,
+    delete_unknown_cluster,
+    get_unknown_thumbnail_path,
+    list_unknown_clusters,
+)
 from worker.state import (
     ALLOWED_FACE_MODELS,
     ANIME_CACHE_DIR,
@@ -26,6 +41,7 @@ from worker.state import (
     CACHE_DIR,
     CCIP_FEAT_PATH,
     CCIP_METRICS_PATH,
+    UNKNOWN_CACHE_DIR,
     WorkerState,
 )
 
@@ -65,6 +81,7 @@ def _create_ort_session(model_path: str, providers: list[str]) -> ort.InferenceS
 def load_models(state: WorkerState) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ANIME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    UNKNOWN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     insightface_root = os.path.expanduser(os.getenv("INSIGHTFACE_HOME", "~/.insightface"))
     if MODEL_NAME not in ALLOWED_FACE_MODELS:
         raise RuntimeError(f"Unsupported FACE_MODEL '{MODEL_NAME}'. Allowed: {sorted(ALLOWED_FACE_MODELS)}")
@@ -139,6 +156,8 @@ def health(request: Request) -> Dict[str, Any]:
         "model": MODEL_NAME,
         "music_provider": MUSIC_PROVIDER,
         "providers": getattr(state, "execution_providers", ["CPUExecutionProvider"]),
+        "unknown_faces_enabled": UNKNOWN_FACES_ENABLED,
+        "frame_skip_enabled": FRAME_SKIP_ENABLED,
         "ready": state.face_app is not None,
         "anime_ready": (
             state.ccip_feat_session is not None
@@ -157,6 +176,7 @@ async def analyze(
     tmdb_api_key: Optional[str] = Form(None),
     mode: str = Form("live"),
     speaker_hints_json: str = Form("[]"),
+    media_key: str = Form(""),
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     verify_token(authorization)
@@ -188,7 +208,19 @@ async def analyze(
     if frame_bytes and mode_norm == "live" and state.face_app is None:
         raise HTTPException(status_code=503, detail="Face model is still loading; please retry shortly.")
 
-    if mode_norm == "anime":
+    frame_dhash = None
+    cached_actors = None
+    scope_key = f"{mode_norm}:{media_key.strip()[:80]}" if media_key.strip() else ""
+    if FRAME_SKIP_ENABLED and frame_bytes and scope_key:
+        frame_dhash = await asyncio.to_thread(compute_dhash, frame_bytes)
+        cached_actors = state.frame_cache.lookup(scope_key, frame_dhash)
+
+    frame_skipped = cached_actors is not None
+    if frame_skipped:
+        async def _reuse_actors():
+            return cached_actors
+        face_task = asyncio.create_task(_reuse_actors())
+    elif mode_norm == "anime":
         face_task = asyncio.create_task(recognize_anime_faces(state, frame_bytes, cast, speaker_hints))
     else:
         face_task = asyncio.create_task(recognize_faces(state, frame_bytes, cast, tmdb_api_key))
@@ -200,8 +232,106 @@ async def analyze(
             if not t.done():
                 t.cancel()
         await asyncio.gather(face_task, music_task, return_exceptions=True)
+
+    if not frame_skipped:
+        actors = annotate_low_confidence(actors)
+        if FRAME_SKIP_ENABLED and scope_key and frame_dhash is not None:
+            state.frame_cache.store(scope_key, frame_dhash, actors)
+
     return {
         "actors": actors,
         "music": music,
         "music_error": music_error,
+        "frame_skipped": frame_skipped,
     }
+
+
+class AssignUnknownRequest(BaseModel):
+    person_id: str
+    person_name: str = ""
+
+
+@app.get("/unknown-faces")
+async def get_unknown_faces(
+    request: Request,
+    include_assigned: bool = False,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    verify_token(authorization)
+    state = _get_state(request)
+    clusters = await asyncio.to_thread(list_unknown_clusters, state, UNKNOWN_CACHE_DIR, include_assigned)
+    return {"enabled": UNKNOWN_FACES_ENABLED, "clusters": clusters}
+
+
+@app.get("/unknown-faces/{cluster_id}/image")
+async def get_unknown_face_image(
+    cluster_id: str,
+    authorization: Optional[str] = Header(None),
+):
+    verify_token(authorization)
+    thumb = get_unknown_thumbnail_path(cluster_id, UNKNOWN_CACHE_DIR)
+    if thumb is None:
+        raise HTTPException(status_code=404, detail="Unknown face thumbnail not found")
+    return FileResponse(str(thumb), media_type="image/jpeg")
+
+
+@app.post("/unknown-faces/{cluster_id}/assign")
+async def assign_unknown_face(
+    cluster_id: str,
+    body: AssignUnknownRequest,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    verify_token(authorization)
+    state = _get_state(request)
+    res = await asyncio.to_thread(
+        assign_unknown_cluster,
+        state,
+        cluster_id,
+        body.person_id,
+        body.person_name,
+        UNKNOWN_CACHE_DIR,
+        CACHE_DIR,
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail="Unknown face cluster not found or invalid person_id")
+    return {"ok": True, **res}
+
+
+@app.delete("/unknown-faces/{cluster_id}")
+async def remove_unknown_face(
+    cluster_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    verify_token(authorization)
+    state = _get_state(request)
+    deleted = await asyncio.to_thread(delete_unknown_cluster, state, cluster_id, UNKNOWN_CACHE_DIR)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Unknown face cluster not found")
+    return {"ok": True, "cluster_id": cluster_id}
+
+
+@app.get("/cache/learn-history")
+async def learn_history(
+    person_id: Optional[str] = None,
+    limit: int = 50,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    verify_token(authorization)
+    entries = await asyncio.to_thread(get_learn_history, CACHE_DIR, person_id, limit)
+    return {"entries": entries}
+
+
+@app.post("/cache/{person_id}/rollback")
+async def rollback_person_ref(
+    person_id: str,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    verify_token(authorization)
+    state = _get_state(request)
+    res = await asyncio.to_thread(rollback_last_ref, state, person_id, CACHE_DIR)
+    if res is None:
+        raise HTTPException(status_code=409, detail="No learned embedding available to roll back (base ref preserved)")
+    return {"ok": True, **res}
