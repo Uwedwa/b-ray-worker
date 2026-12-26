@@ -21,7 +21,7 @@ def compute_dhash(img_bytes: Optional[bytes]) -> Optional[int]:
     try:
         arr = np.frombuffer(img_bytes, dtype=np.uint8)
         gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-        if gray is None or gray.size == 0:
+        if gray is None or gray.size == 0 or float(gray.std()) < 3.0:
             return None
         small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
         diff = small[:, 1:] > small[:, :-1]
