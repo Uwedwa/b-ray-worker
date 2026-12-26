@@ -11,7 +11,7 @@ os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(4096 * 4096))
 import cv2
 import onnxruntime as ort
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from insightface.app import FaceAnalysis
 from pydantic import BaseModel
 from shazamio import Shazam
@@ -289,13 +289,24 @@ async def get_unknown_faces(
 @app.get("/unknown-faces/{cluster_id}/image")
 async def get_unknown_face_image(
     cluster_id: str,
+    request: Request,
     authorization: Optional[str] = Header(None),
 ):
     verify_token(authorization)
-    thumb = get_unknown_thumbnail_path(cluster_id, UNKNOWN_CACHE_DIR)
-    if thumb is None:
+    state = _get_state(request)
+    def _read_thumb() -> Optional[bytes]:
+        with state.unknown_lock:
+            thumb = get_unknown_thumbnail_path(cluster_id, UNKNOWN_CACHE_DIR)
+            if thumb is None:
+                return None
+            try:
+                return thumb.read_bytes()
+            except OSError:
+                return None
+    data = await asyncio.to_thread(_read_thumb)
+    if data is None:
         raise HTTPException(status_code=404, detail="Unknown face thumbnail not found")
-    return FileResponse(str(thumb), media_type="image/jpeg")
+    return Response(content=data, media_type="image/jpeg")
 
 
 @app.post("/unknown-faces/{cluster_id}/assign")

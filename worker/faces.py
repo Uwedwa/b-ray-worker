@@ -67,7 +67,8 @@ def _extract_single_embedding_sync(state: WorkerState, img_bytes: bytes) -> Opti
     if not faces:
         return None
     best = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-    return best.embedding.astype(np.float32)
+    emb = best.embedding.astype(np.float32)
+    return emb if np.isfinite(emb).all() else None
 
 
 async def fetch_tmdb_refs(
@@ -161,7 +162,7 @@ async def get_cast_embeddings(
             mark_tmdb_checked(state, f"{pid}:{tmdb_id}", 86400 if ok else 120)
             refs.extend(extra)
         merged = np.vstack(refs[:MAX_REFS])
-        await asyncio.to_thread(save_refs_locked, state, pid, merged, CACHE_DIR)
+        merged = await asyncio.to_thread(merge_and_save_refs_locked, state, pid, merged, refs[1:], CACHE_DIR)
         return merged
     except Exception:
         mark_no_face(state, pid, 300)

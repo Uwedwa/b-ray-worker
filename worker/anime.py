@@ -14,6 +14,7 @@ from .cache import (
     is_no_face_cached,
     load_cached_refs,
     mark_no_face,
+    merge_and_save_refs_locked,
     save_refs_locked,
 )
 from .faces import SELF_LEARN_ENABLED, _safe_imdecode
@@ -237,7 +238,7 @@ async def get_anime_cast_embeddings(
             mark_no_face(state, cache_key)
             return None
         merged = np.vstack([base_emb])
-        await asyncio.to_thread(save_refs_locked, state, pid, merged, ANIME_CACHE_DIR)
+        merged = await asyncio.to_thread(merge_and_save_refs_locked, state, pid, merged, [], ANIME_CACHE_DIR)
         return merged
     except Exception:
         mark_no_face(state, cache_key, 300)

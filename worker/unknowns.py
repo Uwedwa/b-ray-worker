@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from .cache import MAX_REFS, _append_learn_event, cosine_sim, load_cached_refs, save_cached_refs
+from .security import safe_pid
 from .state import CACHE_DIR, UNKNOWN_CACHE_DIR, WorkerState
 
 logger = logging.getLogger("b-ray-worker.unknowns")
@@ -60,6 +61,8 @@ def _add_ignored_embs(unknown_dir: Path, embs: np.ndarray) -> int:
     if embs is None or embs.size == 0:
         return 0
     arr = np.atleast_2d(embs.astype(np.float32))
+    if arr.ndim != 2 or arr.shape[0] <= 0 or not np.isfinite(arr).all():
+        return 0
     existing = _load_ignored_embs(unknown_dir)
     if existing is not None:
         if existing.shape[1] != arr.shape[1]:
@@ -198,7 +201,9 @@ def _load_index(unknown_dir: Path) -> Dict[str, Dict[str, Any]]:
         return {}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)}
     except Exception:
         return {}
 
@@ -287,7 +292,7 @@ def record_unknown_face(
         return None
     bw = float(bbox[2] - bbox[0]) if bbox is not None and len(bbox) >= 4 else 0.0
     bh = float(bbox[3] - bbox[1]) if bbox is not None and len(bbox) >= 4 else 0.0
-    if bw < UNKNOWN_MIN_FACE_PX or bh < UNKNOWN_MIN_FACE_PX:
+    if not np.isfinite(bw) or not np.isfinite(bh) or bw < UNKNOWN_MIN_FACE_PX or bh < UNKNOWN_MIN_FACE_PX:
         return None
 
     quality = float(bw * bh * max(0.1, det_score))
@@ -463,7 +468,7 @@ def assign_unknown_cluster(
     with state.unknown_lock:
         index = _load_index(unknown_dir)
         meta = index.get(cluster_id)
-        if not meta:
+        if not meta or meta.get("assigned_to"):
             return None
         npy_path = unknown_dir / f"{cluster_id}.npy"
         if not npy_path.exists():
@@ -474,6 +479,18 @@ def assign_unknown_cluster(
         except Exception:
             return None
         if cluster_refs.ndim != 2 or cluster_refs.shape[0] <= 0 or not np.isfinite(cluster_refs).all():
+            return None
+        # Persist index update BEFORE mutating actor .npy / learn_history so disk errors don't split-brain
+        prev_meta = dict(meta)
+        meta["assigned_to"] = pid
+        meta["assigned_name"] = (target_name or "").strip()[:120] or None
+        meta["assigned_at"] = int(time.time())
+        meta["has_image"] = False
+        try:
+            _save_index(unknown_dir, index)
+        except OSError as exc:
+            index[cluster_id] = prev_meta
+            logger.warning("Aborting unknown face assign for %s: failed to save index: %s", cluster_id, exc)
             return None
         saved_to_npy = True
         memory_action = "saved"
@@ -502,6 +519,10 @@ def assign_unknown_cluster(
                     saved_to_npy = save_cached_refs(pid, combined, cache_dir)
                     merged = combined if saved_to_npy else existing
                     memory_action = "hard_example_saved"
+                elif existing.shape[0] >= MAX_REFS:
+                    saved_to_npy = False
+                    merged = existing
+                    memory_action = "skipped_full"
                 else:
                     combined = np.vstack([existing, cluster_refs])[:MAX_REFS]
                     saved_to_npy = save_cached_refs(pid, combined, cache_dir)
@@ -520,15 +541,15 @@ def assign_unknown_cluster(
                         "reason": norm_reason or None,
                     },
                 )
-        if norm_reason not in SKIP_NPY_REASONS and not saved_to_npy:
+        if norm_reason not in SKIP_NPY_REASONS and memory_action != "skipped_full" and not saved_to_npy:
+            index[cluster_id] = prev_meta
+            try:
+                _save_index(unknown_dir, index)
+            except OSError:
+                pass
             logger.warning("Aborting unknown face assign for %s -> %s: failed to save .npy", cluster_id, pid)
             return None
-        meta["assigned_to"] = pid
-        meta["assigned_name"] = (target_name or "").strip()[:120] or None
-        meta["assigned_at"] = int(time.time())
-        meta["has_image"] = False
         state.unknown_embs_cache.pop(f"{unknown_dir}:{cluster_id}", None)
-        _save_index(unknown_dir, index)
         for ext in (".npy", ".jpg"):
             fp = unknown_dir / f"{cluster_id}{ext}"
             if fp.exists():
@@ -573,13 +594,21 @@ def delete_unknown_cluster(
         meta = index.get(cluster_id)
         if meta is None:
             return False
+        index.pop(cluster_id, None)
+        try:
+            _save_index(unknown_dir, index)
+        except OSError as exc:
+            logger.warning("Failed to save index while deleting %s: %s", cluster_id, exc)
+            return False
+        state.unknown_embs_cache.pop(f"{unknown_dir}:{cluster_id}", None)
         norm_reason = _normalize_reason(reason)
         if norm_reason in IGNORE_ON_DISMISS_REASONS:
             npy_fp = unknown_dir / f"{cluster_id}.npy"
             if npy_fp.exists():
                 try:
                     arr = np.atleast_2d(np.load(npy_fp, allow_pickle=False).astype(np.float32))
-                    _add_ignored_embs(unknown_dir, arr)
+                    if np.isfinite(arr).all():
+                        _add_ignored_embs(unknown_dir, arr)
                 except Exception as exc:
                     logger.debug("Failed to add %s to ignored_faces.npy: %s", cluster_id, exc)
         record_unknown_feedback(
@@ -592,9 +621,6 @@ def delete_unknown_cluster(
             timestamp_sec=meta.get("timestamp_sec"),
             unknown_dir=unknown_dir,
         )
-        index.pop(cluster_id, None)
-        state.unknown_embs_cache.pop(f"{unknown_dir}:{cluster_id}", None)
-        _save_index(unknown_dir, index)
         for ext in (".npy", ".jpg"):
             fp = unknown_dir / f"{cluster_id}{ext}"
             if fp.exists():
