@@ -110,9 +110,22 @@ def record_unknown_feedback(
     }
     try:
         unknown_dir.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(entry, separators=(",", ":")) + "\n"
-        with open(_feedback_path(unknown_dir), "a", encoding="utf-8") as f:
-            f.write(line)
+        target = _feedback_path(unknown_dir)
+        lines: List[str] = []
+        if target.exists():
+            lines = [ln for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        lines.append(json.dumps(entry, separators=(",", ":")))
+        if len(lines) > 500:
+            lines = lines[-500:]
+        fd, tmp_name = tempfile.mkstemp(prefix=".feedback_", suffix=".jsonl", dir=str(unknown_dir))
+        os.close(fd)
+        try:
+            with open(tmp_name, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp_name, target)
+        finally:
+            if os.path.exists(tmp_name):
+                os.remove(tmp_name)
         return True
     except OSError as exc:
         logger.warning("Failed to record unknown feedback: %s", exc)
@@ -436,7 +449,12 @@ def assign_unknown_cluster(
         if not npy_path.exists():
             return None
         norm_reason = _normalize_reason(reason)
-        cluster_refs = np.atleast_2d(np.load(npy_path, allow_pickle=False).astype(np.float32))
+        try:
+            cluster_refs = np.atleast_2d(np.load(npy_path, allow_pickle=False).astype(np.float32))
+        except Exception:
+            return None
+        if cluster_refs.ndim != 2 or cluster_refs.shape[0] <= 0 or not np.isfinite(cluster_refs).all():
+            return None
         existing = load_cached_refs(pid, cache_dir, expected_dim=cluster_refs.shape[1])
         saved_to_npy = True
         memory_action = "saved"
