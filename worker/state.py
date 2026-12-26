@@ -64,6 +64,7 @@ class WorkerState:
     unknown_lock: threading.Lock = field(default_factory=threading.Lock)
     no_face_cache: Dict[str, float] = field(default_factory=dict)
     tmdb_checked_cache: Dict[str, float] = field(default_factory=dict)
+    unknown_embs_cache: Dict[str, Any] = field(default_factory=dict)
     frame_cache: FrameSimilarityCache = field(default_factory=FrameSimilarityCache)
     music_breaker: MusicCircuitBreaker = field(
         default_factory=lambda: MusicCircuitBreaker(

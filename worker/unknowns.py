@@ -141,14 +141,20 @@ def record_unknown_face(
         for cid, meta in index.items():
             if meta.get("assigned_to"):
                 continue
-            npy_path = unknown_dir / f"{cid}.npy"
-            if not npy_path.exists():
-                continue
-            try:
-                refs = np.atleast_2d(np.load(npy_path, allow_pickle=False).astype(np.float32))
-            except Exception:
-                continue
-            if refs.shape[1] != emb_f32.shape[0] or not np.isfinite(refs).all():
+            cache_key = f"{unknown_dir}:{cid}"
+            refs = state.unknown_embs_cache.get(cache_key)
+            if refs is None:
+                npy_path = unknown_dir / f"{cid}.npy"
+                if not npy_path.exists():
+                    continue
+                try:
+                    refs = np.atleast_2d(np.load(npy_path, allow_pickle=False).astype(np.float32))
+                except Exception:
+                    continue
+                if not np.isfinite(refs).all():
+                    continue
+                state.unknown_embs_cache[cache_key] = refs
+            if refs.ndim != 2 or refs.shape[0] <= 0 or refs.shape[1] != emb_f32.shape[0] or not np.isfinite(refs).all():
                 continue
             sim = max(cosine_sim(emb_f32, r) for r in refs)
             if sim > best_sim:
@@ -164,6 +170,7 @@ def record_unknown_face(
             if best_refs.shape[0] < UNKNOWN_MAX_REFS and best_sim < 0.90:
                 updated = np.vstack([best_refs, emb_f32])[:UNKNOWN_MAX_REFS]
                 _save_npy_atomic(unknown_dir / f"{best_cid}.npy", updated)
+                state.unknown_embs_cache[f"{unknown_dir}:{best_cid}"] = updated
             # Refresh thumbnail if new crop has better quality
             if quality > float(meta.get("best_quality", 0.0)):
                 jpg = _crop_face_jpeg(img, bbox)
@@ -180,7 +187,9 @@ def record_unknown_face(
             return None
 
         cid = f"unk_{secrets.token_hex(6)}"
-        _save_npy_atomic(unknown_dir / f"{cid}.npy", np.atleast_2d(emb_f32))
+        new_arr = np.atleast_2d(emb_f32)
+        _save_npy_atomic(unknown_dir / f"{cid}.npy", new_arr)
+        state.unknown_embs_cache[f"{unknown_dir}:{cid}"] = new_arr
         jpg = _crop_face_jpeg(img, bbox)
         has_img = False
         if jpg:
@@ -258,7 +267,16 @@ def assign_unknown_cluster(
         meta["assigned_to"] = pid
         meta["assigned_name"] = (target_name or "").strip()[:120] or None
         meta["assigned_at"] = int(time.time())
+        meta["has_image"] = False
+        state.unknown_embs_cache.pop(f"{unknown_dir}:{cluster_id}", None)
         _save_index(unknown_dir, index)
+        for ext in (".npy", ".jpg"):
+            fp = unknown_dir / f"{cluster_id}{ext}"
+            if fp.exists():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
         return {
             "cluster_id": cluster_id,
             "person_id": pid,
@@ -280,6 +298,7 @@ def delete_unknown_cluster(
         if cluster_id not in index:
             return False
         index.pop(cluster_id, None)
+        state.unknown_embs_cache.pop(f"{unknown_dir}:{cluster_id}", None)
         _save_index(unknown_dir, index)
         for ext in (".npy", ".jpg"):
             fp = unknown_dir / f"{cluster_id}{ext}"

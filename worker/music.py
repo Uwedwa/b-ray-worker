@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import tempfile
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -127,6 +128,8 @@ async def _recognize_music_acrcloud(audio_bytes: bytes) -> Tuple[Optional[Dict[s
     for prefix in ("https://", "http://"):
         if clean_host.lower().startswith(prefix):
             clean_host = clean_host[len(prefix):]
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.\-]*(:[0-9]{1,5})?$", clean_host):
+        return None, "InvalidAcrCloudHost"
     url = f"https://{clean_host}/v1/identify"
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(

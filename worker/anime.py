@@ -16,7 +16,7 @@ from .cache import (
     mark_no_face,
     save_refs_locked,
 )
-from .faces import _safe_imdecode
+from .faces import SELF_LEARN_ENABLED, _safe_imdecode
 from .security import _safe_fetch_image
 from .state import ANIME_CACHE_DIR, WorkerState
 
@@ -283,6 +283,8 @@ def _score_anime_faces_sync(
         scored: List[Tuple[float, float, int, np.ndarray]] = []
         for idx, (p, p_refs) in enumerate(cast_embs):
             dists = distance_fn(f_emb, p_refs)
+            if dists.size == 0 or not np.isfinite(dists).all():
+                continue
             raw_dist = float(np.min(dists))
             adj_dist = max(0.0, raw_dist - 0.03) if _matches_speaker_hint(p, hints_lower) else raw_dist
             scored.append((adj_dist, raw_dist, idx, dists))
@@ -313,7 +315,8 @@ def _score_anime_faces_sync(
                 continue
             conf = round(max(0.0, min(1.0, 1.0 - best_raw)), 3)
             if (
-                append_ref_fn is not None
+                SELF_LEARN_ENABLED
+                and append_ref_fn is not None
                 and len(cast_embs) >= 2
                 and best_refs is not None
                 and best_refs.shape[0] < eff_max_refs

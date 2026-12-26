@@ -330,8 +330,11 @@ async def rollback_person_ref(
     authorization: Optional[str] = Header(None),
 ) -> Dict[str, Any]:
     verify_token(authorization)
+    pid = person_id.strip()
+    if not pid or len(pid) > 128:
+        raise HTTPException(status_code=400, detail="Invalid person_id length")
     state = _get_state(request)
-    res = await asyncio.to_thread(rollback_last_ref, state, person_id, CACHE_DIR)
+    res = await asyncio.to_thread(rollback_last_ref, state, pid, CACHE_DIR)
     if res is None:
         raise HTTPException(status_code=409, detail="No learned embedding available to roll back (base ref preserved)")
     return {"ok": True, **res}

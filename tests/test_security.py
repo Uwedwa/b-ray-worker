@@ -117,6 +117,13 @@ def test_resolve_safe_image_ips_and_pinning():
     assert orig_v6 == "example.com"
 
 
+def test_internal_host_blocked_on_redirect_hops():
+    # Allowed on initial request (hop 0)
+    assert resolve_safe_image_ips("http://10.0.3.3:8096/Items/1/Images/Primary", allow_internal=True) is not None
+    # Blocked on redirect hops (allow_internal=False)
+    assert resolve_safe_image_ips("http://10.0.3.3:8096/Items/1/Images/Primary", allow_internal=False) is None
+
+
 @pytest.mark.asyncio
 async def test_read_limited_allows_and_rejects():
     assert await _read_limited(None, 10, "frame") is None

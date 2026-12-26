@@ -36,7 +36,7 @@ def verify_token(authorization: Optional[str], expected_token: Optional[str] = N
         raise HTTPException(status_code=401, detail="Invalid worker token")
 
 
-def resolve_safe_image_ips(url: str) -> Optional[Tuple[str, List[str]]]:
+def resolve_safe_image_ips(url: str, allow_internal: bool = True) -> Optional[Tuple[str, List[str]]]:
     """Validate URL scheme/host and resolve all TCP IPs, rejecting non-global targets.
 
     Returns (original_hostname, validated_ip_list) on success, or None if blocked/invalid.
@@ -46,7 +46,7 @@ def resolve_safe_image_ips(url: str) -> Optional[Tuple[str, List[str]]]:
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             return None
         host = parsed.hostname.lower()
-        if host in ALLOWED_INTERNAL_IMAGE_HOSTS:
+        if allow_internal and host in ALLOWED_INTERNAL_IMAGE_HOSTS:
             return host, [host]
         if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
             return None
@@ -87,8 +87,8 @@ def is_safe_image_url(url: str) -> bool:
     return resolve_safe_image_ips(url) is not None
 
 
-async def resolve_safe_image_ips_async(url: str) -> Optional[Tuple[str, List[str]]]:
-    return await asyncio.to_thread(resolve_safe_image_ips, url)
+async def resolve_safe_image_ips_async(url: str, allow_internal: bool = True) -> Optional[Tuple[str, List[str]]]:
+    return await asyncio.to_thread(resolve_safe_image_ips, url, allow_internal)
 
 
 async def is_safe_image_url_async(url: str) -> bool:
@@ -134,8 +134,8 @@ def safe_pid(pid: str) -> str:
 
 async def _safe_fetch_image(client: httpx.AsyncClient, url: str, timeout_sec: float = 8.0) -> Optional[bytes]:
     cur_url = url
-    for _ in range(4):
-        resolved = await resolve_safe_image_ips_async(cur_url)
+    for hop in range(4):
+        resolved = await resolve_safe_image_ips_async(cur_url, allow_internal=(hop == 0))
         if not resolved:
             return None
         _host, ips = resolved

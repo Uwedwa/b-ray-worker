@@ -51,12 +51,20 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta-cuda
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=cuda,enable={{is_default_branch}}
+            type=semver,pattern={{version}}-cuda
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.cuda
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/${{ github.repository }}:cuda
+          tags: ${{ steps.meta-cuda.outputs.tags }}
+          labels: ${{ steps.meta-cuda.outputs.labels }}
           cache-from: type=gha,scope=cuda
           cache-to: type=gha,scope=cuda,mode=max
