@@ -191,7 +191,7 @@ def _detect_anime_faces_sync(state: WorkerState, img_bytes: bytes) -> List[Tuple
         crop = img[y1:y2, x1:x2]
         crop_info.append(f"{x2 - x1}x{y2 - y1}@({x1},{y1})")
         emb = _extract_ccip_feat_sync(state, crop)
-        if emb is not None:
+        if emb is not None and np.isfinite(emb).all():
             results.append(([float(x), float(y), float(x + w), float(y + h)], emb))
     logger.debug("det img=%dx%d stage=%s raw_boxes=%d cropped=%d crops=%s", iw, ih, det_stage, len(boxes), len(results), crop_info)
     return results
@@ -233,7 +233,7 @@ async def get_anime_cast_embeddings(
             mark_no_face(state, cache_key, 600)
             return None
         base_emb = await asyncio.to_thread(_extract_anime_portrait_embedding_sync, state, img_bytes)
-        if base_emb is None:
+        if base_emb is None or not np.isfinite(base_emb).all():
             mark_no_face(state, cache_key)
             return None
         merged = np.vstack([base_emb])
